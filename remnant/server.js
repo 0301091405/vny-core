@@ -1,0 +1,1780 @@
+const express = require('express');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+app.disable('x-powered-by'); // don't reveal Express
+app.use(express.json({ limit: '50kb' }));
+// ============================================================
+//  SECURITY LAYER 1: Global middleware — every request passes here
+// ============================================================
+app.use((req, res, next) => {
+    // --- path normalization & dashboard file blocking ---
+    let decoded;
+    try { decoded = decodeURIComponent(req.path).toLowerCase(); } catch { return res.status(400).end(); }
+    // block ANY request with "dashboard" in path that isn't the exact /dashboard route
+    if (decoded !== '/dashboard' && decoded.includes('dashboard')) return res.status(404).end();
+    // block path traversal attempts
+    if (decoded.includes('..') || decoded.includes('%2e') || decoded.includes('\\')) return res.status(400).end();
+
+    // --- security headers on ALL responses ---
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    // --- CSP for admin pages (allows unsafe-inline for dashboard scripts/styles) ---
+    if (req.path.startsWith('/dashboard') || req.path.startsWith('/auth/') || req.path.startsWith('/api/admin')) {
+        res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https://thumbnails.roblox.com https://cdn.discordapp.com data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+        // prevent caching of admin pages
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+    }
+    next();
+});
+app.use(express.static(path.join(__dirname, 'public')));
+
+// --- config ---
+const PORT = process.env.PORT || 3000;
+const SERVER_URL = process.env.SERVER_URL || `http://localhost:${PORT}`;
+const HEARTBEAT_TIMEOUT = 120;
+const SESSION_CLEANUP = 600;
+
+// --- discord oauth ---
+const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '';
+const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+const DISCORD_ADMIN_IDS = (process.env.DISCORD_ADMIN_ID || '').split(',').map(s => s.trim()).filter(Boolean);
+const DISCORD_REDIRECT = `${SERVER_URL}/auth/discord/callback`;
+const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, ip, ua }
+const oauthStates = new Map();   // state -> { created }
+const OAUTH_STATE_TTL = 300000;  // 5 min
+const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours (was 7 days)
+const MAX_ADMIN_SESSIONS = 2; // max concurrent sessions per admin
+
+// encrypt/decrypt session tokens for db persistence
+// key derived from discord client secret (in env vars, never in repo)
+let _sessKeyBuf = null;
+function _sessKey() { if (!_sessKeyBuf) _sessKeyBuf = crypto.createHash('sha256').update(DISCORD_CLIENT_SECRET || 'fallback').digest(); return _sessKeyBuf; }
+function encryptToken(token) {
+    const iv = crypto.randomBytes(16);
+    const cipher = crypto.createCipheriv('aes-256-cbc', _sessKey(), iv);
+    return iv.toString('hex') + ':' + cipher.update(token, 'utf8', 'hex') + cipher.final('hex');
+}
+function decryptToken(enc) {
+    const [ivHex, data] = enc.split(':');
+    const decipher = crypto.createDecipheriv('aes-256-cbc', _sessKey(), Buffer.from(ivHex, 'hex'));
+    return decipher.update(data, 'hex', 'utf8') + decipher.final('utf8');
+}
+
+// persist admin sessions to db so they survive restarts/deploys
+function loadAdminSessions() {
+    try {
+        const db = loadDB();
+        const now = Date.now();
+        let restored = 0;
+        for (const s of (db.admin_sessions || [])) {
+            if (now - s.created > ADMIN_SESSION_TTL) continue; // expired
+            if (s.token_enc) {
+                try {
+                    const token = decryptToken(s.token_enc);
+                    adminSessions.set(token, { discord_id: s.discord_id, discord_name: s.discord_name, avatar: s.avatar, created: s.created, ip: s.ip });
+                    restored++;
+                } catch { /* decryption failed — key changed, skip */ }
+            }
+        }
+        if (restored) console.log(`[auth] restored ${restored} admin session(s)`);
+    } catch {}
+}
+function hashToken(t) { return crypto.createHash('sha256').update(t).digest('hex'); }
+function saveAdminSessions() {
+    try {
+        const db = loadDB();
+        db.admin_sessions = [];
+        for (const [token, sess] of adminSessions) {
+            db.admin_sessions.push({ token_enc: encryptToken(token), token_prefix: token.slice(0, 8), ...sess });
+        }
+        saveDB(db);
+    } catch {}
+}
+// rate limit: max 10 auth attempts per IP per 5 min
+const authAttempts = new Map();  // ip -> { count, resetAt }
+function checkAuthRate(req) {
+    const ip = getClientIP(req);
+    const now = Date.now();
+    let entry = authAttempts.get(ip);
+    if (!entry || now > entry.resetAt) {
+        entry = { count: 0, resetAt: now + 300000 };
+        authAttempts.set(ip, entry);
+    }
+    entry.count++;
+    if (entry.count > 10) return false;
+    return true;
+}
+
+// --- db (json file + github persistence) ---
+const DB_PATH = path.join(__dirname, 'data', 'db.json');
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
+const GITHUB_REPO = '0301091405/remnant-server';
+const GITHUB_DB_PATH = 'data/db.json';
+const GITHUB_DB_BRANCH = 'data'; // separate branch to avoid triggering render auto-deploy
+let _gh_sha = null;       // tracks github file sha for updates
+let _db_dirty = false;     // true when local changes need syncing
+
+let _dbCache = null;
+function loadDB() {
+    if (_dbCache) return _dbCache;
+    try {
+        _dbCache = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
+        if (!_dbCache.users) _dbCache.users = [];
+        return _dbCache;
+    } catch {
+        _dbCache = { keys: [], sessions: [], bans: [], log: [], users: [] };
+        return _dbCache;
+    }
+}
+
+function saveDB(db) {
+    _dbCache = db;
+    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+    _db_dirty = true;
+}
+
+// load db.json from github data branch (restores data after deploy)
+async function ghLoad() {
+    if (!GITHUB_TOKEN) return false;
+    try {
+        const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}?ref=${GITHUB_DB_BRANCH}`, {
+            headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+        });
+        if (res.status !== 200) {
+            // try main branch as fallback (migration from old setup)
+            const resFallback = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}`, {
+                headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+            });
+            if (resFallback.status !== 200) { console.log('[db] github: no existing db'); return false; }
+            // found on main — will migrate to data branch on next save
+            const fallbackData = await resFallback.json();
+            const fallbackContent = Buffer.from(fallbackData.content, 'base64').toString('utf8');
+            const db = JSON.parse(fallbackContent);
+            _gh_sha = null; // force create on data branch
+            _db_dirty = true; // trigger save to data branch
+            console.log('[db] migrating db from main to data branch');
+            // continue with normal restore flow using this db
+            const _now = Date.now();
+            db.sessions = (db.sessions || []).filter(s => s.last_hb && (_now - new Date(s.last_hb).getTime()) < SESSION_CLEANUP * 1000);
+            if (!db.users) db.users = [];
+            _dbCache = null; // invalidate cache before disk write
+            fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+            fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+            _dbCache = db; // populate cache with restored data
+            console.log(`[db] restored from github/main (${db.keys.length} keys, ${(db.users||[]).length} users)`);
+            return true;
+        }
+        const data = await res.json();
+        const content = Buffer.from(data.content, 'base64').toString('utf8');
+        const db = JSON.parse(content);
+        _gh_sha = data.sha;
+        // restore sessions: keep recently active ones (instead of clearing all)
+        const _now = Date.now();
+        db.sessions = (db.sessions || []).filter(s => {
+            if (!s.last_hb) return false;
+            return (_now - new Date(s.last_hb).getTime()) < SESSION_CLEANUP * 1000;
+        });
+        console.log(`[db] restored ${db.sessions.length} active sessions`);
+        // ensure users array exists (migration for older dbs)
+        if (!db.users) db.users = [];
+        // backfill users from auth logs — extracts ALL unique players
+        if (db.users.length === 0 && db.log && db.log.length > 0) {
+            const seen = new Map(); // user_id -> aggregated info
+            // logs are chronological (oldest first), iterate forward
+            const authLogs = db.log.filter(l => l.action === 'auth' && l.meta && l.meta.user_id);
+            for (const l of authLogs) {
+                const uid = l.meta.user_id;
+                const player = (l.detail || '').split(' loaded ')[0] || null;
+                const executor = ((l.detail || '').match(/loaded \((.+)\)/) || [])[1] || null;
+                if (!seen.has(uid)) {
+                    seen.set(uid, {
+                        user_id: uid,
+                        player,
+                        hwid: l.meta.hwid || null,
+                        key: l.meta.key || null,
+                        executor,
+                        first_seen: l.at,
+                        last_seen: l.at,
+                        total_loads: 1,
+                        place_id: l.meta.place_id || null,
+                        job_id: null
+                    });
+                } else {
+                    const u = seen.get(uid);
+                    u.player = player || u.player;
+                    u.hwid = l.meta.hwid || u.hwid;
+                    u.executor = executor || u.executor;
+                    u.last_seen = l.at;
+                    u.total_loads++;
+                    u.place_id = l.meta.place_id || u.place_id;
+                }
+            }
+            db.users = Array.from(seen.values());
+            if (db.users.length > 0) console.log(`[db] backfilled ${db.users.length} users from ${authLogs.length} auth logs`);
+        }
+        _dbCache = null; // invalidate cache before disk write
+        fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+        fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+        _dbCache = db; // populate cache with restored data
+        // mark dirty if we backfilled users so startup sync pushes them
+        if (db.users.length > 0 && !content.includes('"users"')) _db_dirty = true;
+        console.log(`[db] restored from github (${db.keys.length} keys, ${db.users.length} users, ${db.log.length} logs)`);
+        return true;
+    } catch (e) {
+        console.log('[db] github load failed:', e.message);
+        return false;
+    }
+}
+
+// ensure data branch exists (create from main if not)
+async function ensureDataBranch() {
+    try {
+        const refRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/git/ref/heads/${GITHUB_DB_BRANCH}`, {
+            headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+        });
+        if (refRes.status === 200) return true;
+        // get main branch sha
+        const mainRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/git/ref/heads/main`, {
+            headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+        });
+        if (mainRes.status !== 200) return false;
+        const mainData = await mainRes.json();
+        // create data branch
+        const createRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/git/refs`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ref: `refs/heads/${GITHUB_DB_BRANCH}`, sha: mainData.object.sha })
+        });
+        console.log(`[db] created '${GITHUB_DB_BRANCH}' branch: ${createRes.status}`);
+        return createRes.status === 201;
+    } catch (e) { console.log('[db] branch create error:', e.message); return false; }
+}
+
+// save db.json to github data branch (persist across deploys, won't trigger redeploy)
+async function ghSave() {
+    if (!GITHUB_TOKEN || !_db_dirty) return;
+    try {
+        await ensureDataBranch();
+        const db = loadDB();
+        const content = Buffer.from(JSON.stringify(db, null, 2)).toString('base64');
+        const body = { message: `db sync ${new Date().toISOString().slice(0,16)}`, content, branch: GITHUB_DB_BRANCH };
+        if (_gh_sha) body.sha = _gh_sha;
+        const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}`, {
+            method: 'PUT',
+            headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (res.status === 200 || res.status === 201) {
+            const result = await res.json();
+            _gh_sha = result.content.sha;
+            _db_dirty = false;
+            console.log('[db] synced to github/data');
+        } else if (res.status === 409) {
+            console.log('[db] sha conflict, refetching...');
+            const getRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}?ref=${GITHUB_DB_BRANCH}`, {
+                headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+            });
+            if (getRes.status === 200) {
+                const d = await getRes.json();
+                _gh_sha = d.sha;
+                _db_dirty = true;
+            }
+        } else {
+            console.log('[db] github save failed:', res.status);
+        }
+    } catch (e) {
+        console.log('[db] github save error:', e.message);
+    }
+}
+
+function genKey() {
+    const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+    return `VNY-${seg()}-${seg()}-${seg()}-${seg()}`;
+}
+
+function genToken() {
+    return crypto.randomBytes(32).toString('hex');
+}
+
+function sanitize(s) { return typeof s === 'string' ? s.replace(/[<>"'&]/g, c => ({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c])) : s; }
+function addLog(db, action, detail, meta) {
+    const entry = { action: sanitize(action), detail: sanitize(detail), at: new Date().toISOString() };
+    if (meta) {
+        const cleanMeta = {};
+        for (const [k, v] of Object.entries(meta)) {
+            cleanMeta[k] = typeof v === 'string' ? sanitize(v) : v;
+        }
+        entry.meta = cleanMeta;
+    }
+    db.log.push(entry);
+    if (db.log.length > 100000) db.log.splice(0, db.log.length - 100000);
+}
+
+// --- cookie helpers ---
+function parseCookies(req) {
+    const str = req.headers.cookie || '';
+    const obj = {};
+    str.split(';').forEach(c => {
+        const [k, ...v] = c.trim().split('=');
+        if (k) obj[k] = decodeURIComponent(v.join('='));
+    });
+    return obj;
+}
+
+// --- admin auth middleware (discord session only) ---
+function getClientIP(req) { return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip; }
+// subnet comparison — allows cloudflare/render proxy IP rotation within same network
+function sameNetwork(ip1, ip2) {
+    if (!ip1 || !ip2) return ip1 === ip2;
+    // ipv4: compare /16 (first 2 octets)
+    const a = ip1.split('.'), b = ip2.split('.');
+    if (a.length === 4 && b.length === 4) return a[0] === b[0] && a[1] === b[1];
+    // ipv6: compare /48 (first 3 groups)
+    return ip1.split(':').slice(0, 3).join(':') === ip2.split(':').slice(0, 3).join(':');
+}
+function adminAuth(req, res, next) {
+    const cookies = parseCookies(req);
+    const sessToken = cookies.vny_session;
+    if (sessToken && adminSessions.has(sessToken)) {
+        const sess = adminSessions.get(sessToken);
+        const ip = getClientIP(req);
+        // check TTL (8 hours)
+        if (Date.now() - sess.created > ADMIN_SESSION_TTL) {
+            adminSessions.delete(sessToken);
+            saveAdminSessions();
+            // fall through to "no valid session" below
+        } else {
+            // IP audit — log network changes but don't kill session
+            // cloudflare/render proxies rotate IPs across datacenters, binding breaks sessions
+            // security: HttpOnly+Secure+SameSite cookie, CSRF tokens, Discord OAuth whitelist
+            if (sess.ip && sess.ip !== ip) {
+                if (!sameNetwork(sess.ip, ip)) {
+                    console.log(`[auth] IP network change: ${sess.ip} -> ${ip} (${sess.discord_name})`);
+                }
+                sess.ip = ip;
+            }
+            // CSRF check for POST requests
+            if (req.method === 'POST') {
+                const csrfHeader = req.headers['x-csrf-token'];
+                if (!csrfHeader || hashToken(sessToken) !== csrfHeader) {
+                    console.log(`[auth] CSRF check failed on ${req.path} from ${ip}`);
+                    return res.status(403).json({ error: 'csrf' });
+                }
+            }
+            req.adminUser = sess;
+            return next();
+        }
+    }
+    // no valid session
+    // API paths: uniform 404 — attacker cannot distinguish real endpoints from fake ones
+    if (req.path.startsWith('/api/')) return res.status(404).end();
+    // page paths (/dashboard): redirect to login
+    return res.redirect('/auth/login');
+}
+
+// --- discord oauth routes ---
+app.get('/auth/login', (req, res) => {
+    if (!checkAuthRate(req)) return res.status(429).send('try later');
+    if (DISCORD_CLIENT_ID) {
+        // minimal login page — no branding, no product name, nothing revealing
+        res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>login</title>
+<style>*{margin:0;padding:0;box-sizing:border-box}body{background:#0a0a0a;color:#e0e0e0;font-family:'SF Mono','Cascadia Code','Consolas',monospace;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.card{background:#111;border:1px solid #1c1c1c;border-radius:12px;padding:40px;text-align:center;max-width:380px;width:90%}
+.sub{font-size:11px;color:#555;margin-bottom:32px}
+.btn{display:inline-flex;align-items:center;gap:10px;background:#5865F2;color:#fff;border:none;padding:12px 28px;border-radius:8px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;transition:all .15s}
+.btn:hover{background:#4752C4;transform:translateY(-1px)}
+.btn svg{width:20px;height:20px}
+</style></head><body>
+<div class="card">
+<div class="sub">authentication required</div>
+<a class="btn" href="/auth/discord"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z"/></svg>continue</a>
+</div></body></html>`);
+    } else {
+        res.status(404).end();
+    }
+});
+
+app.get('/auth/discord', (req, res) => {
+    if (!DISCORD_CLIENT_ID) return res.redirect('/auth/login');
+    if (!checkAuthRate(req)) return res.status(429).send('too many attempts — try later');
+    // generate CSRF state token
+    const state = crypto.randomBytes(32).toString('hex');
+    oauthStates.set(state, { created: Date.now() });
+    // cleanup expired states
+    for (const [k, v] of oauthStates) {
+        if (Date.now() - v.created > OAUTH_STATE_TTL) oauthStates.delete(k);
+    }
+    const params = new URLSearchParams({
+        client_id: DISCORD_CLIENT_ID,
+        redirect_uri: DISCORD_REDIRECT,
+        response_type: 'code',
+        scope: 'identify',
+        state,
+    });
+    res.redirect(`https://discord.com/api/oauth2/authorize?${params}`);
+});
+
+app.get('/auth/discord/callback', async (req, res) => {
+    if (!checkAuthRate(req)) return res.status(429).send('too many attempts — try later');
+    const { code, state } = req.query;
+    if (!code || !state) return res.redirect('/auth/login');
+    // validate CSRF state
+    if (!oauthStates.has(state)) {
+        console.log('[auth] invalid or expired oauth state');
+        return res.redirect('/auth/login');
+    }
+    oauthStates.delete(state);
+    try {
+        // exchange code for token
+        const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                client_id: DISCORD_CLIENT_ID,
+                client_secret: DISCORD_CLIENT_SECRET,
+                grant_type: 'authorization_code',
+                code,
+                redirect_uri: DISCORD_REDIRECT,
+            }),
+        });
+        if (!tokenRes.ok) throw new Error('token exchange failed');
+        const tokenData = await tokenRes.json();
+
+        // get user info
+        const userRes = await fetch('https://discord.com/api/users/@me', {
+            headers: { 'Authorization': `Bearer ${tokenData.access_token}` },
+        });
+        if (!userRes.ok) throw new Error('user fetch failed');
+        const user = await userRes.json();
+
+        // check if authorized
+        if (!DISCORD_ADMIN_IDS.includes(user.id)) {
+            console.log(`[auth] REJECTED: ${user.username} (${user.id}) — not in admin list`);
+            const db = loadDB();
+            addLog(db, 'security_alert', `unauthorized discord login attempt`, { discord_id: user.id, discord_name: user.username, ip: getClientIP(req) });
+            saveDB(db);
+            return res.status(403).send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>denied</title>
+<style>body{background:#0a0a0a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;font-size:14px}</style></head>
+<body>access denied</body></html>`);
+        }
+
+        // enforce max concurrent sessions per admin (revoke oldest)
+        const existingSessions = [];
+        for (const [tok, s] of adminSessions) {
+            if (s.discord_id === user.id) existingSessions.push({ tok, created: s.created });
+        }
+        existingSessions.sort((a, b) => a.created - b.created);
+        while (existingSessions.length >= MAX_ADMIN_SESSIONS) {
+            const oldest = existingSessions.shift();
+            adminSessions.delete(oldest.tok);
+        }
+
+        // create session (IP-bound)
+        const sessToken = crypto.randomBytes(48).toString('hex');
+        const clientIP = getClientIP(req);
+        adminSessions.set(sessToken, {
+            discord_id: user.id,
+            discord_name: user.username,
+            avatar: user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : null,
+            created: Date.now(),
+            ip: clientIP,
+            ua: (req.headers['user-agent'] || '').slice(0, 100),
+        });
+
+        const db = loadDB();
+        addLog(db, 'admin_login', `discord: ${user.username} (${user.id})`);
+        saveDB(db);
+        saveAdminSessions(); // persist session across restarts
+
+        console.log(`[auth] discord login: ${user.username}`);
+        // SameSite=Lax (not Strict) — Strict breaks OAuth redirect flow because
+        // the redirect from discord.com is cross-site, and Strict won't send the cookie.
+        // Lax is safe: only sends on top-level GET (no POST), and all mutations require CSRF token.
+        res.setHeader('Set-Cookie', `vny_session=${sessToken}; HttpOnly; Path=/; Max-Age=${8*3600}; SameSite=Lax${SERVER_URL.startsWith('https') ? '; Secure' : ''}`);
+        res.redirect('/dashboard');
+    } catch (e) {
+        console.log('[auth] discord callback error:', e.message);
+        res.redirect('/auth/login');
+    }
+});
+
+app.get('/auth/logout', (req, res) => {
+    const cookies = parseCookies(req);
+    if (cookies.vny_session) {
+        adminSessions.delete(cookies.vny_session);
+        saveAdminSessions();
+    }
+    res.setHeader('Set-Cookie', 'vny_session=; HttpOnly; Path=/; Max-Age=0');
+    res.redirect('/auth/login');
+});
+
+// ============================================================
+//  PROTECTION ENGINE v2
+//  - VM key derivation (custom bytecode interpreter)
+//  - RC4 stream cipher (session-unique keys)
+//  - encrypted string table (4-byte rotating XOR)
+//  - rotating-hash integrity verification
+//  - anti-hook / anti-debug / anti-spy / anti-dump
+//  - watermarking (key hash embedded for leak tracing)
+//  - all variable names randomized per delivery
+// ============================================================
+
+function rc4(key, data) {
+    const S = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) S[i] = i;
+    let j = 0;
+    for (let i = 0; i < 256; i++) {
+        j = (j + S[i] + key.charCodeAt(i % key.length)) & 255;
+        [S[i], S[j]] = [S[j], S[i]];
+    }
+    const out = Buffer.alloc(data.length);
+    let x = 0, y = 0;
+    for (let i = 0; i < data.length; i++) {
+        x = (x + 1) & 255;
+        y = (y + S[x]) & 255;
+        [S[x], S[y]] = [S[y], S[x]];
+        out[i] = data[i] ^ S[(S[x] + S[y]) & 255];
+    }
+    return out;
+}
+
+function integrityTag(data, keyBytes) {
+    let h = 0x12345678;
+    const len = Math.min(data.length, 8192);
+    const kl = keyBytes.length;
+    for (let i = 0; i < len; i++) {
+        h = (((h << 7) | (h >>> 25)) ^ data[i] ^ keyBytes[i % kl]) >>> 0;
+    }
+    return h;
+}
+
+function encStr(str, keyBytes) {
+    const buf = Buffer.from(str, 'utf8');
+    let out = '';
+    for (let i = 0; i < buf.length; i++) {
+        out += '\\x' + (buf[i] ^ keyBytes[i % keyBytes.length]).toString(16).padStart(2, '0');
+    }
+    return out;
+}
+
+function genVMProgram(targetBytes) {
+    const prog = [];
+    for (let i = 0; i < targetBytes.length; i++) {
+        const t = targetBytes[i];
+        const s = Math.floor(Math.random() * 4);
+        if (s === 0) {
+            const a = Math.floor(Math.random() * 256);
+            prog.push(1,0,a,0, 1,1,t^a,0, 3,2,0,1, 8,i,2,0);
+        } else if (s === 1) {
+            const a = Math.floor(Math.random() * 256);
+            prog.push(1,0,a,0, 1,1,(t-a+256)&255,0, 2,2,0,1, 8,i,2,0);
+        } else if (s === 2) {
+            const a = Math.floor(Math.random() * 256);
+            const b = Math.floor(Math.random() * 256);
+            prog.push(1,0,a,0, 1,1,b,0, 3,2,0,1, 1,3,t^a^b,0, 3,4,2,3, 8,i,4,0);
+        } else {
+            const a = Math.floor(Math.random() * 256);
+            const d = Math.floor(Math.random() * 256);
+            prog.push(1,0,a,0, 1,1,t^a,0, 1,5,d,0, 5,6,0,5, 0,0,0,0, 3,2,0,1, 8,i,2,0);
+        }
+        if (Math.random() > 0.4) {
+            const dop = [0,1,3][Math.floor(Math.random()*3)];
+            prog.push(dop, Math.floor(Math.random()*8), Math.floor(Math.random()*256), Math.floor(Math.random()*8));
+        }
+    }
+    prog.push(9,0,0,0);
+    return prog;
+}
+
+function wrapProtection(script, token, userKey) {
+    const rc4KeyStr = crypto.createHash('sha256').update(token+':rc4').digest('hex').slice(0,32);
+    const hmacKeyStr = crypto.createHash('sha256').update(token+':hmac').digest('hex').slice(0,16);
+    const rc4KeyBytes = Array.from(Buffer.from(rc4KeyStr, 'ascii'));
+    const hmacKeyBytes = Array.from(Buffer.from(hmacKeyStr, 'ascii'));
+
+    const plainBuf = Buffer.from(script, 'utf8');
+    const encBuf = rc4(rc4KeyStr, plainBuf);
+    const encB64 = encBuf.toString('base64');
+
+    const tagVal = integrityTag(plainBuf, hmacKeyBytes);
+    const tagBytes = [(tagVal>>>24)&0xFF,(tagVal>>>16)&0xFF,(tagVal>>>8)&0xFF,tagVal&0xFF];
+
+    const allTarget = [...rc4KeyBytes, ...hmacKeyBytes, ...tagBytes];
+    const vmProg = genVMProgram(allTarget);
+    const vmXK = Array.from(crypto.randomBytes(4));
+    const vmProgEnc = vmProg.map((n, i) => n ^ vmXK[i % 4]);
+
+    const chunks = [];
+    let pos = 0;
+    while (pos < encB64.length) {
+        const sz = 200 + Math.floor(Math.random() * 300);
+        chunks.push(encB64.slice(pos, pos + sz));
+        pos += sz;
+    }
+
+    const rng = () => '_' + crypto.randomBytes(4).toString('hex');
+    const v = {};
+    ['die','env','ls','pc','tp','ts','tb','st','mt','bi',
+     'vm','vpk','vpe','vpd','drv','rc4k','hmk','etag',
+     'rc4fn','b64fn','stk','ste','sdf',
+     'ch','asm','pay','res','fn','wd','chk'].forEach(n => v[n] = rng());
+
+    const strKey = Array.from(crypto.randomBytes(4));
+    const strings = [
+        'builtin','function:','0x','BaseScript','Source',
+        'spy','remotespy','simplespy','dex','explorer',
+        'hydroxide','infinite yield','CoreGui','Players',
+        'function','userdata',
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',
+        '==','=','[A-Za-z0-9+/]'
+    ];
+    const encStrings = strings.map(s => '"' + encStr(s, strKey) + '"');
+
+    const wm = crypto.createHash('md5').update(userKey).digest('hex').slice(0,16);
+    const wmVars = wm.match(/.{4}/g).map((h,i) => `local _w${i}=0x${h}`).join(';');
+
+    const chunkTable = chunks.map(c => `"${c}"`).join(',');
+
+    return `do
+${wmVars}
+local ${v.die}=function()pcall(function()game:GetService("Players").LocalPlayer:Kick("")end)end
+local ${v.chk},_werr=pcall(function()
+
+local ${v.ls}=loadstring
+local ${v.pc}=pcall
+local ${v.tp}=type
+local ${v.ts}=tostring
+local ${v.tb}=table
+local ${v.st}=string
+local ${v.mt}=math
+local ${v.bi}=bit32
+
+local ${v.stk}={${strKey.join(',')}}
+local ${v.ste}={${encStrings.join(',')}}
+local function ${v.sdf}(_i)
+local _s=${v.ste}[_i]
+local _r={}
+for _j=1,#_s do _r[_j]=${v.st}.char(${v.bi}.bxor(${v.st}.byte(_s,_j),${v.stk}[((_j-1)%4)+1]))end
+return ${v.tb}.concat(_r)
+end
+
+${v.pc}(function()if debug then if debug.getinfo then ${v.pc}(debug.getinfo,${v.die})end;if debug.getupvalue then ${v.pc}(function()debug.getupvalue(${v.die},1)end)end end end)
+${v.pc}(function()if script and script:IsA(${v.sdf}(4))then ${v.pc}(function()script[${v.sdf}(5)]=""end)${v.pc}(function()script:Destroy()end)end end)
+${v.pc}(function()if getscriptbytecode then getscriptbytecode=nil end;if decompile then decompile=nil end end)
+
+local function ${v.vm}(_p)
+local _r={[0]=0,0,0,0,0,0,0,0}
+local _o={}
+local _ip=1
+while _ip<=#_p do
+local _op,_a,_b,_c=_p[_ip],_p[_ip+1],_p[_ip+2],_p[_ip+3]
+if _op==0 then
+elseif _op==1 then _r[_a]=_b
+elseif _op==2 then _r[_a]=((_r[_b]or 0)+(_r[_c]or 0))%256
+elseif _op==3 then _r[_a]=${v.bi}.bxor(_r[_b]or 0,_r[_c]or 0)
+elseif _op==4 then _r[_a]=${v.bi}.band(_r[_b]or 0,_r[_c]or 0)
+elseif _op==5 then _r[_a]=${v.bi}.bor(_r[_b]or 0,_r[_c]or 0)
+elseif _op==6 then _r[_a]=${v.bi}.lshift(_r[_b]or 0,(_r[_c]or 0)%32)%256
+elseif _op==7 then _r[_a]=${v.bi}.rshift(_r[_b]or 0,(_r[_c]or 0)%32)
+elseif _op==8 then _o[_a+1]=_r[_b]or 0
+elseif _op==9 then break
+end
+_ip=_ip+4
+end
+return _o
+end
+
+local ${v.vpk}={${vmXK.join(',')}}
+local ${v.vpe}={${vmProgEnc.join(',')}}
+local ${v.vpd}={}
+for _i=1,#${v.vpe} do ${v.vpd}[_i]=${v.bi}.bxor(${v.vpe}[_i],${v.vpk}[((_i-1)%4)+1])end
+${v.vpe}=nil;${v.vpk}=nil
+
+local ${v.drv}=${v.vm}(${v.vpd})
+${v.vpd}=nil
+
+local ${v.rc4k}={}
+for _i=1,32 do ${v.rc4k}[_i]=${v.drv}[_i]end
+local ${v.hmk}={}
+for _i=1,16 do ${v.hmk}[_i]=${v.drv}[32+_i]end
+local ${v.etag}=(${v.drv}[49]or 0)*16777216+(${v.drv}[50]or 0)*65536+(${v.drv}[51]or 0)*256+(${v.drv}[52]or 0)
+${v.drv}=nil
+
+local function ${v.rc4fn}(_kb,_d)
+local _S={}
+for i=0,255 do _S[i]=i end
+local _j,_kl=0,#_kb
+for i=0,255 do
+_j=(_j+_S[i]+_kb[(i%_kl)+1])%256
+_S[i],_S[_j]=_S[_j],_S[i]
+end
+local _o,_x,_y={},0,0
+for i=1,#_d do
+_x=(_x+1)%256
+_y=(_y+_S[_x])%256
+_S[_x],_S[_y]=_S[_y],_S[_x]
+_o[i]=${v.st}.char(${v.bi}.bxor(${v.st}.byte(_d,i),_S[(_S[_x]+_S[_y])%256]))
+end
+return ${v.tb}.concat(_o)
+end
+
+local function ${v.b64fn}(_d)
+local _l={}
+local _a=${v.sdf}(17)
+for i=0,63 do _l[${v.st}.sub(_a,i+1,i+1)]=i end
+local _r,_n={},0
+for c in ${v.st}.gmatch(_d,${v.sdf}(20))do _n=_n+1;_r[_n]=_l[c]end
+local _o,_m={},0
+local _fg=${v.mt}.floor(_n/4)
+for i=1,_fg*4,4 do
+local a,b,c,e=_r[i],_r[i+1],_r[i+2],_r[i+3]
+local w=a*262144+b*4096+c*64+e
+_m=_m+1;_o[_m]=${v.st}.char(${v.mt}.floor(w/65536)%256)
+_m=_m+1;_o[_m]=${v.st}.char(${v.mt}.floor(w/256)%256)
+_m=_m+1;_o[_m]=${v.st}.char(w%256)
+end
+local _rm=_n%4
+if _rm==2 then
+local w=_r[_n-1]*262144+_r[_n]*4096
+_m=_m+1;_o[_m]=${v.st}.char(${v.mt}.floor(w/65536)%256)
+elseif _rm==3 then
+local w=_r[_n-2]*262144+_r[_n-1]*4096+_r[_n]*64
+_m=_m+1;_o[_m]=${v.st}.char(${v.mt}.floor(w/65536)%256)
+_m=_m+1;_o[_m]=${v.st}.char(${v.mt}.floor(w/256)%256)
+end
+return ${v.tb}.concat(_o)
+end
+
+local ${v.ch}={${chunkTable}}
+local ${v.asm}=${v.tb}.concat(${v.ch})
+${v.ch}=nil
+local ${v.pay}=${v.b64fn}(${v.asm})
+${v.asm}=nil
+local ${v.res}=${v.rc4fn}(${v.rc4k},${v.pay})
+${v.pay}=nil;${v.rc4k}=nil
+
+do
+local _h=0x12345678
+local _kl=#${v.hmk}
+for i=1,${v.mt}.min(#${v.res},8192)do
+local _rot=${v.bi}.bor(${v.bi}.lshift(_h,7),${v.bi}.rshift(_h,25))
+_h=${v.bi}.bxor(${v.bi}.bxor(_rot,${v.st}.byte(${v.res},i)),${v.hmk}[((i-1)%_kl)+1])
+end
+if _h~=${v.etag} then ${v.die}()return end
+end
+${v.hmk}=nil
+
+local ${v.fn},_err=${v.ls}(${v.res})
+${v.res}=nil
+if not ${v.fn} then ${v.die}()return end
+task.spawn(function()
+while task.wait(8+${v.mt}.random()*7)do
+${v.pc}(function()
+local _cg=game:GetService(${v.sdf}(13))
+for _,c in pairs(_cg:GetChildren())do
+local n=${v.st}.lower(c.Name)
+if ${v.st}.find(n,${v.sdf}(7))or ${v.st}.find(n,${v.sdf}(8))or ${v.st}.find(n,${v.sdf}(9))or ${v.st}.find(n,${v.sdf}(10))or ${v.st}.find(n,${v.sdf}(11))then
+${v.die}()
+end
+end
+end)
+end
+end)
+${v.fn}()
+
+end)
+if not ${v.chk} then ${v.die}()end
+
+end`;
+}
+
+// ============================================================
+//  SCRIPT DELIVERY
+// ============================================================
+
+// GET /l — bootstrap with key UI (xor-encoded URL, auth-only)
+// NOTE: /l is fetched on every script execution, so it must NOT burn the
+// 10-attempts/5min auth budget — a dedicated, wider loader limit guards spam.
+const loaderHits = new Map(); // ip -> { count, resetAt }
+app.get('/l', (req, res) => {
+    const ip = getClientIP(req);
+    const _now = Date.now();
+    let _lh = loaderHits.get(ip);
+    if (!_lh || _now > _lh.resetAt) { _lh = { count: 0, resetAt: _now + 300000 }; loaderHits.set(ip, _lh); }
+    _lh.count++;
+    if (_lh.count > 120) return res.status(429).send('-- rate limited');
+    const ua = req.headers['user-agent'] || '';
+    // log loader hits (skip self-ping and uptimerobot)
+    if (!ua.includes('UptimeRobot') && !ua.includes('node')) {
+        const db = loadDB();
+        addLog(db, 'loader_hit', `${ip}`, { ua: ua.slice(0, 80) });
+        saveDB(db);
+    }
+    const xKey = 'vny';
+    const urlBytes = Array.from(Buffer.from(SERVER_URL)).map((b, i) =>
+        b ^ xKey.charCodeAt(i % xKey.length)
+    );
+    const xorHex = urlBytes.map(b => '\\x' + b.toString(16).padStart(2, '0')).join('');
+
+    const devMode = req.query.dev === '1';
+    const loader = `
+local _DEV=${devMode ? 'true' : 'false'}
+local function _x(s,k) local r={} for i=1,#s do r[i]=string.char(bit32.bxor(string.byte(s,i),string.byte(k,(i-1)%#k+1))) end return table.concat(r) end
+local _U=_x("${xorHex}","${xKey}")
+local _R=request or http_request or (syn and syn.request) or fluxus_request or (http and http.request)
+if not _R then return end
+local _S=game:GetService("HttpService")
+local _P=game:GetService("Players").LocalPlayer
+local TS=game:GetService("TweenService")
+local UIS=game:GetService("UserInputService")
+local _H="none"
+pcall(function() _H=gethwid() end)
+if _H=="none" then pcall(function() _H=get_hwid() end) end
+if _H=="none" then pcall(function() _H=tostring(_P.UserId).."-"..tostring(game.PlaceId) end) end
+local _E="?"
+pcall(function() _E=select(1,identifyexecutor()) end)
+if _E=="?" then pcall(function() _E=getexecutorname() end) end
+
+local _gp
+pcall(function() _gp=gethui() end)
+if not _gp then pcall(function() _gp=game:GetService("CoreGui") end) end
+if not _gp then _gp=_P:WaitForChild("PlayerGui") end
+
+local _isMobile=UIS.TouchEnabled and not UIS.KeyboardEnabled
+local _dev=_isMobile and "mobile" or "pc"
+local _loadT=tick()
+
+-- saved key: auto-load if valid, skip UI entirely
+local _KP="vny/key.txt"
+local _SK=""
+pcall(function()
+    if isfile and isfile(_KP) then _SK=readfile(_KP):match("^%s*(.-)%s*$") or "" end
+end)
+if _SK~="" then
+    local _loaded=false
+    pcall(function()
+        local r=_R({Url=_U.."/a",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({k=_SK,h=_H,p=_P.Name,u=_P.UserId,e=_E,pi=game.PlaceId,j=game.JobId,d=_dev,dev=_DEV and "1" or nil})})
+        if r.StatusCode==200 then
+            local d=_S:JSONDecode(r.Body)
+            loadstring(d.sc)()
+            local _T=d.t
+            task.spawn(function() while task.wait(30) do pcall(function() local q=_R({Url=_U.."/h",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({t=_T,k=_SK,h=_H,p=_P.Name,u=_P.UserId,pi=game.PlaceId,j=game.JobId,d=_dev,up=math.floor(tick()-_loadT)})}) if q and q.StatusCode==403 then _P:Kick("") end end) end end)
+            _loaded=true
+        else
+            pcall(function() delfile(_KP) end)
+        end
+    end)
+    if _loaded then return end
+end
+
+-- theme
+local T={window=Color3.fromRGB(15,15,15),top=Color3.fromRGB(30,30,30),rim=Color3.fromRGB(55,55,55),edge=Color3.fromRGB(44,44,44),well=Color3.fromRGB(23,23,23),text=Color3.fromRGB(255,255,255),sec=Color3.fromRGB(140,140,140),neg=Color3.fromRGB(229,72,77),ok=Color3.fromRGB(76,195,138)}
+local ti=TweenInfo.new
+local function tw(obj,dur,props,d)
+    local t=TS:Create(obj,ti(dur,Enum.EasingStyle.Quad,Enum.EasingDirection.Out,0,false,d or 0),props)
+    t:Play() return t
+end
+
+local sg=Instance.new("ScreenGui")
+sg.Name="V"..math.random(1000,9999)
+sg.ResetOnSpawn=false
+sg.DisplayOrder=99999
+sg.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+sg.Parent=_gp
+
+local function _startHB(tok,hbKey)
+    task.spawn(function() while task.wait(30) do pcall(function() local q=_R({Url=_U.."/h",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({t=tok,k=hbKey,h=_H,p=_P.Name,u=_P.UserId,pi=game.PlaceId,j=game.JobId,d=_dev,up=math.floor(tick()-_loadT)})}) if q and q.StatusCode==403 then _P:Kick("") end end) end end)
+end
+
+if _isMobile then
+-- ================================================================
+--  MOBILE UI
+-- ================================================================
+
+local overlay=Instance.new("Frame")
+overlay.Size=UDim2.new(1,0,1,0)
+overlay.BackgroundColor3=Color3.new(0,0,0)
+overlay.BackgroundTransparency=0.4
+overlay.BorderSizePixel=0
+overlay.Parent=sg
+
+local card=Instance.new("Frame")
+card.Size=UDim2.new(0.82,0,0,260)
+card.AnchorPoint=Vector2.new(0.5,0.5)
+card.Position=UDim2.new(0.5,0,0.45,0)
+card.BackgroundColor3=T.window
+card.BackgroundTransparency=1
+card.BorderSizePixel=0
+card.Parent=sg
+Instance.new("UICorner",card).CornerRadius=UDim.new(0,8)
+local cs=Instance.new("UIStroke",card); cs.Color=T.rim; cs.Thickness=1; cs.Transparency=1
+
+-- title bar
+local mtb=Instance.new("Frame")
+mtb.Size=UDim2.new(1,0,0,36)
+mtb.BackgroundColor3=Color3.fromRGB(10,10,10)
+mtb.BackgroundTransparency=1
+mtb.BorderSizePixel=0
+mtb.Parent=card
+Instance.new("UICorner",mtb).CornerRadius=UDim.new(0,8)
+
+local mvny=Instance.new("TextLabel")
+mvny.Size=UDim2.new(0,40,1,0); mvny.Position=UDim2.new(0,14,0,0)
+mvny.BackgroundTransparency=1; mvny.Text="VNY"; mvny.TextTransparency=1
+mvny.TextColor3=T.text; mvny.TextSize=15; mvny.Font=Enum.Font.GothamBlack
+mvny.TextXAlignment=Enum.TextXAlignment.Left; mvny.Parent=mtb
+
+local msep=Instance.new("TextLabel")
+msep.Size=UDim2.new(0,14,1,0); msep.Position=UDim2.new(0,54,0,0)
+msep.BackgroundTransparency=1; msep.Text="//"; msep.TextTransparency=1
+msep.TextColor3=T.rim; msep.TextSize=13; msep.Font=Enum.Font.GothamBold
+msep.TextXAlignment=Enum.TextXAlignment.Left; msep.Parent=mtb
+
+local mbn=Instance.new("TextLabel")
+mbn.Size=UDim2.new(0,70,1,0); mbn.Position=UDim2.new(0,72,0,0)
+mbn.BackgroundTransparency=1; mbn.Text="remnant"; mbn.TextTransparency=1
+mbn.TextColor3=T.sec; mbn.TextSize=13; mbn.Font=Enum.Font.Gotham
+mbn.TextXAlignment=Enum.TextXAlignment.Left; mbn.Parent=mtb
+
+local mcls=Instance.new("TextButton")
+mcls.Size=UDim2.new(0,36,0,36); mcls.Position=UDim2.new(1,-36,0,0)
+mcls.BackgroundTransparency=1; mcls.Text="x"; mcls.TextTransparency=1
+mcls.TextColor3=T.sec; mcls.TextSize=16; mcls.Font=Enum.Font.GothamBold
+mcls.Parent=mtb
+mcls.MouseButton1Click:Connect(function() sg:Destroy() end)
+
+local mtsep=Instance.new("Frame")
+mtsep.Size=UDim2.new(1,0,0,1); mtsep.Position=UDim2.new(0,0,1,-1)
+mtsep.BackgroundColor3=T.rim; mtsep.BackgroundTransparency=1; mtsep.BorderSizePixel=0; mtsep.Parent=mtb
+
+-- content
+local mct=Instance.new("Frame")
+mct.Size=UDim2.new(1,0,1,-36); mct.Position=UDim2.new(0,0,0,36)
+mct.BackgroundTransparency=1; mct.BorderSizePixel=0; mct.Parent=card
+
+-- key input
+local minp=Instance.new("TextBox")
+minp.Size=UDim2.new(1,-28,0,42); minp.Position=UDim2.new(0,14,0,18)
+minp.BackgroundColor3=T.well; minp.BackgroundTransparency=1; minp.BorderSizePixel=0
+minp.TextColor3=Color3.fromRGB(190,190,190); minp.PlaceholderText="enter key"
+minp.PlaceholderColor3=Color3.fromRGB(50,50,50); minp.Text=""
+minp.TextSize=14; minp.Font=Enum.Font.Gotham; minp.ClearTextOnFocus=false; minp.Parent=mct
+Instance.new("UICorner",minp).CornerRadius=UDim.new(0,6)
+local mis=Instance.new("UIStroke",minp); mis.Color=T.rim; mis.Transparency=1
+local mpad=Instance.new("UIPadding",minp); mpad.PaddingLeft=UDim.new(0,10); mpad.PaddingRight=UDim.new(0,10)
+
+-- load button
+local mbt=Instance.new("TextButton")
+mbt.Size=UDim2.new(1,-28,0,46); mbt.Position=UDim2.new(0,14,0,72)
+mbt.BackgroundColor3=T.text; mbt.BackgroundTransparency=1; mbt.BorderSizePixel=0
+mbt.TextColor3=Color3.new(0,0,0); mbt.TextTransparency=1
+mbt.Text="LOAD"; mbt.TextSize=15; mbt.Font=Enum.Font.GothamBold
+mbt.AutoButtonColor=false; mbt.Parent=mct
+Instance.new("UICorner",mbt).CornerRadius=UDim.new(0,6)
+
+-- discord button
+local mdc=Instance.new("TextButton")
+mdc.Size=UDim2.new(1,-28,0,34); mdc.Position=UDim2.new(0,14,0,128)
+mdc.BackgroundColor3=T.well; mdc.BackgroundTransparency=1; mdc.BorderSizePixel=0
+mdc.TextColor3=T.sec; mdc.TextTransparency=1
+mdc.Text="discord"; mdc.TextSize=12; mdc.Font=Enum.Font.Gotham
+mdc.AutoButtonColor=false; mdc.Parent=mct
+Instance.new("UICorner",mdc).CornerRadius=UDim.new(0,6)
+local mds=Instance.new("UIStroke",mdc); mds.Color=T.edge; mds.Transparency=1
+mdc.MouseButton1Click:Connect(function()
+    pcall(function() if setclipboard then setclipboard("https://discord.gg/TF9eEW9ev6") end end)
+    mdc.Text="copied" task.delay(1.5,function() pcall(function() mdc.Text="discord" end) end)
+end)
+
+-- status
+local mst=Instance.new("TextLabel")
+mst.Size=UDim2.new(1,-28,0,20); mst.Position=UDim2.new(0,14,0,172)
+mst.BackgroundTransparency=1; mst.Text=""; mst.TextTransparency=1
+mst.TextColor3=T.sec; mst.TextSize=11; mst.Font=Enum.Font.Gotham
+mst.TextXAlignment=Enum.TextXAlignment.Left; mst.Parent=mct
+
+-- version
+local mver=Instance.new("TextLabel")
+mver.Size=UDim2.new(0,50,0,20); mver.Position=UDim2.new(1,-64,0,172)
+mver.BackgroundTransparency=1; mver.Text="v5.10"; mver.TextTransparency=1
+mver.TextColor3=Color3.fromRGB(40,40,40); mver.TextSize=10; mver.Font=Enum.Font.Gotham
+mver.TextXAlignment=Enum.TextXAlignment.Right; mver.Parent=mct
+
+-- mobile platform tag
+local mpt=Instance.new("TextLabel")
+mpt.Size=UDim2.new(1,-28,0,16); mpt.Position=UDim2.new(0,14,0,196)
+mpt.BackgroundTransparency=1; mpt.Text="mobile"; mpt.TextTransparency=1
+mpt.TextColor3=Color3.fromRGB(30,30,30); mpt.TextSize=9; mpt.Font=Enum.Font.Gotham
+mpt.TextXAlignment=Enum.TextXAlignment.Center; mpt.Parent=mct
+
+-- intro animation
+overlay.BackgroundTransparency=1
+card.Position=UDim2.new(0.5,0,0.5,0)
+task.delay(0,function()
+    tw(overlay,0.3,{BackgroundTransparency=0.4})
+    tw(card,0.35,{BackgroundTransparency=0,Position=UDim2.new(0.5,0,0.45,0)})
+    tw(cs,0.35,{Transparency=0})
+    tw(mtb,0.3,{BackgroundTransparency=0},0.05)
+    tw(mtsep,0.25,{BackgroundTransparency=0},0.1)
+    tw(mvny,0.3,{TextTransparency=0},0.1)
+    tw(msep,0.3,{TextTransparency=0},0.15)
+    tw(mbn,0.3,{TextTransparency=0},0.2)
+    tw(mcls,0.3,{TextTransparency=0},0.15)
+    tw(minp,0.3,{BackgroundTransparency=0},0.2)
+    tw(mis,0.3,{Transparency=0},0.2)
+    tw(mbt,0.25,{BackgroundTransparency=0,TextTransparency=0},0.28)
+    tw(mdc,0.25,{BackgroundTransparency=0,TextTransparency=0},0.34)
+    tw(mds,0.25,{Transparency=0},0.34)
+    tw(mver,0.3,{TextTransparency=0},0.38)
+    tw(mpt,0.3,{TextTransparency=0},0.4)
+end)
+
+-- auth
+local function _mauth(key)
+    if key=="" then mst.Text="enter a key" mst.TextColor3=T.neg tw(mst,0.2,{TextTransparency=0}) return end
+    mst.Text="validating" mst.TextColor3=T.sec tw(mst,0.2,{TextTransparency=0})
+    mbt.Active=false tw(mbt,0.15,{BackgroundColor3=Color3.fromRGB(40,40,40),TextTransparency=0.5})
+    local ok,err=pcall(function()
+        local r=_R({Url=_U.."/a",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({k=key,h=_H,p=_P.Name,u=_P.UserId,e=_E,pi=game.PlaceId,j=game.JobId,d=_dev})})
+        if r.StatusCode==403 then mst.Text="banned" mst.TextColor3=T.neg return end
+        if r.StatusCode~=200 then mst.Text="invalid key" mst.TextColor3=T.neg mbt.Active=true tw(mbt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) return end
+        mst.Text="loading" mst.TextColor3=T.ok
+        pcall(function() if not isfolder("vny") then makefolder("vny") end writefile(_KP,key) end)
+        local d=_S:JSONDecode(r.Body)
+        tw(card,0.3,{BackgroundTransparency=1})
+        tw(cs,0.3,{Transparency=1})
+        tw(overlay,0.3,{BackgroundTransparency=1})
+        tw(mtb,0.2,{BackgroundTransparency=1})
+        tw(mvny,0.15,{TextTransparency=1})
+        tw(msep,0.15,{TextTransparency=1})
+        tw(mbn,0.15,{TextTransparency=1})
+        tw(minp,0.15,{BackgroundTransparency=1,TextTransparency=1})
+        tw(mbt,0.15,{BackgroundTransparency=1,TextTransparency=1})
+        tw(mdc,0.15,{BackgroundTransparency=1,TextTransparency=1})
+        tw(mst,0.15,{TextTransparency=1})
+        tw(card,0.3,{Position=UDim2.new(0.5,0,0.4,0)})
+        task.wait(0.35)
+        sg:Destroy()
+        loadstring(d.sc)()
+        _startHB(d.t,key)
+    end)
+    if not ok then mst.Text="error" mst.TextColor3=T.neg mbt.Active=true tw(mbt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) end
+end
+
+mbt.MouseButton1Click:Connect(function() _mauth(minp.Text) end)
+minp.FocusLost:Connect(function(ep) if ep then _mauth(minp.Text) end end)
+
+else
+-- ================================================================
+--  PC UI (unchanged)
+-- ================================================================
+
+local W,H=280,210
+
+local border=Instance.new("Frame")
+border.Size=UDim2.new(0,W,0,H)
+border.Position=UDim2.new(0.5,-W/2,0.5,-H/2+40)
+border.BackgroundColor3=Color3.fromRGB(150,150,150)
+border.BackgroundTransparency=1
+border.BorderSizePixel=0
+border.Parent=sg
+
+local rim=Instance.new("Frame")
+rim.Size=UDim2.new(1,-2,1,-2); rim.Position=UDim2.new(0,1,0,1)
+rim.BackgroundColor3=T.rim; rim.BackgroundTransparency=1; rim.BorderSizePixel=0; rim.Parent=border
+
+local edg=Instance.new("Frame")
+edg.Size=UDim2.new(1,-10,1,-10); edg.Position=UDim2.new(0,5,0,5)
+edg.BackgroundColor3=T.edge; edg.BackgroundTransparency=1; edg.BorderSizePixel=0; edg.Parent=rim
+
+local win=Instance.new("Frame")
+win.Size=UDim2.new(1,-2,1,-2); win.Position=UDim2.new(0,1,0,1)
+win.BackgroundColor3=T.window; win.BackgroundTransparency=1; win.BorderSizePixel=0
+win.ClipsDescendants=true; win.Parent=edg
+
+local tb=Instance.new("Frame")
+tb.Size=UDim2.new(1,0,0,26)
+tb.BackgroundColor3=Color3.fromRGB(10,10,10); tb.BackgroundTransparency=1
+tb.BorderSizePixel=0; tb.Parent=win
+
+local vny=Instance.new("TextLabel")
+vny.Size=UDim2.new(0,36,1,0); vny.Position=UDim2.new(0,10,0,0)
+vny.BackgroundTransparency=1; vny.Text="VNY"; vny.TextTransparency=1
+vny.TextColor3=T.text; vny.TextSize=13; vny.Font=Enum.Font.GothamBlack
+vny.TextXAlignment=Enum.TextXAlignment.Left
+vny.TextStrokeColor3=Color3.new(0,0,0); vny.TextStrokeTransparency=0.2; vny.Parent=tb
+
+local sep=Instance.new("TextLabel")
+sep.Size=UDim2.new(0,10,1,0); sep.Position=UDim2.new(0,46,0,0)
+sep.BackgroundTransparency=1; sep.Text="//"; sep.TextTransparency=1
+sep.TextColor3=T.rim; sep.TextSize=11; sep.Font=Enum.Font.GothamBold
+sep.TextXAlignment=Enum.TextXAlignment.Left
+sep.TextStrokeColor3=Color3.new(0,0,0); sep.TextStrokeTransparency=0.3; sep.Parent=tb
+
+local bn=Instance.new("TextLabel")
+bn.Size=UDim2.new(0,60,1,0); bn.Position=UDim2.new(0,60,0,0)
+bn.BackgroundTransparency=1; bn.Text="remnant"; bn.TextTransparency=1
+bn.TextColor3=T.sec; bn.TextSize=11; bn.Font=Enum.Font.Gotham
+bn.TextXAlignment=Enum.TextXAlignment.Left
+bn.TextStrokeColor3=Color3.new(0,0,0); bn.TextStrokeTransparency=0.3; bn.Parent=tb
+
+local cls=Instance.new("TextButton")
+cls.Size=UDim2.new(0,26,0,26); cls.Position=UDim2.new(1,-26,0,0)
+cls.BackgroundTransparency=1; cls.Text="x"; cls.TextTransparency=1
+cls.TextColor3=T.sec; cls.TextSize=12; cls.Font=Enum.Font.GothamBold
+cls.Parent=tb
+local _oldMB=UIS.MouseBehavior
+local _oldMI=UIS.MouseIconEnabled
+cls.MouseButton1Click:Connect(function()
+    UIS.MouseBehavior=_oldMB; UIS.MouseIconEnabled=_oldMI
+    sg:Destroy()
+end)
+
+local tsep=Instance.new("Frame")
+tsep.Size=UDim2.new(1,0,0,1); tsep.Position=UDim2.new(0,0,1,-1)
+tsep.BackgroundColor3=T.rim; tsep.BackgroundTransparency=1; tsep.BorderSizePixel=0; tsep.Parent=tb
+
+local ct=Instance.new("Frame")
+ct.Size=UDim2.new(1,0,1,-26); ct.Position=UDim2.new(0,0,0,26)
+ct.BackgroundTransparency=1; ct.BorderSizePixel=0; ct.Parent=win
+
+local inp=Instance.new("TextBox")
+inp.Size=UDim2.new(1,-24,0,30); inp.Position=UDim2.new(0,12,0,16)
+inp.BackgroundColor3=T.well; inp.BackgroundTransparency=1; inp.BorderSizePixel=0
+inp.TextColor3=Color3.fromRGB(190,190,190); inp.PlaceholderText="enter key"
+inp.PlaceholderColor3=Color3.fromRGB(50,50,50); inp.Text=""
+inp.TextSize=11; inp.Font=Enum.Font.Gotham; inp.ClearTextOnFocus=false; inp.Parent=ct
+Instance.new("UICorner",inp).CornerRadius=UDim.new(0,3)
+local is=Instance.new("UIStroke",inp); is.Color=T.rim; is.Transparency=1
+
+local bt=Instance.new("TextButton")
+bt.Size=UDim2.new(1,-24,0,30); bt.Position=UDim2.new(0,12,0,56)
+bt.BackgroundColor3=T.text; bt.BackgroundTransparency=1; bt.BorderSizePixel=0
+bt.TextColor3=Color3.new(0,0,0); bt.TextTransparency=1
+bt.Text="LOAD"; bt.TextSize=12; bt.Font=Enum.Font.GothamBold
+bt.AutoButtonColor=false; bt.Parent=ct
+Instance.new("UICorner",bt).CornerRadius=UDim.new(0,3)
+
+local dc=Instance.new("TextButton")
+dc.Size=UDim2.new(1,-24,0,24); dc.Position=UDim2.new(0,12,0,96)
+dc.BackgroundColor3=T.well; dc.BackgroundTransparency=1; dc.BorderSizePixel=0
+dc.TextColor3=T.sec; dc.TextTransparency=1
+dc.Text="discord"; dc.TextSize=10; dc.Font=Enum.Font.Gotham
+dc.AutoButtonColor=false; dc.Parent=ct
+Instance.new("UICorner",dc).CornerRadius=UDim.new(0,3)
+local ds=Instance.new("UIStroke",dc); ds.Color=T.edge; ds.Transparency=1
+dc.MouseButton1Click:Connect(function()
+    pcall(function() if setclipboard then setclipboard("https://discord.gg/TF9eEW9ev6") end end)
+    dc.Text="copied" task.delay(1.5,function() pcall(function() dc.Text="discord" end) end)
+end)
+
+local st=Instance.new("TextLabel")
+st.Size=UDim2.new(1,-24,0,16); st.Position=UDim2.new(0,12,0,126)
+st.BackgroundTransparency=1; st.Text=""; st.TextTransparency=1
+st.TextColor3=T.sec; st.TextSize=9; st.Font=Enum.Font.Gotham
+st.TextXAlignment=Enum.TextXAlignment.Left; st.Parent=ct
+
+local ver=Instance.new("TextLabel")
+ver.Size=UDim2.new(0,40,0,16); ver.Position=UDim2.new(1,-52,0,126)
+ver.BackgroundTransparency=1; ver.Text="v5.10"; ver.TextTransparency=1
+ver.TextColor3=Color3.fromRGB(40,40,40); ver.TextSize=9; ver.Font=Enum.Font.Gotham
+ver.TextXAlignment=Enum.TextXAlignment.Right; ver.Parent=ct
+
+UIS.MouseBehavior=Enum.MouseBehavior.Default
+UIS.MouseIconEnabled=true
+
+border.Position=UDim2.new(0.5,-W/2,0.5,-H/2+80)
+task.delay(0,function()
+    tw(border,0.35,{BackgroundTransparency=0})
+    tw(rim,0.35,{BackgroundTransparency=0})
+    tw(edg,0.3,{BackgroundTransparency=0},0.05)
+    tw(win,0.3,{BackgroundTransparency=0},0.08)
+    tw(tb,0.25,{BackgroundTransparency=0},0.1)
+    tw(tsep,0.25,{BackgroundTransparency=0},0.1)
+    tw(border,0.4,{Position=UDim2.new(0.5,-W/2,0.5,-H/2)})
+    tw(vny,0.3,{TextTransparency=0},0.15)
+    tw(sep,0.3,{TextTransparency=0},0.2)
+    tw(bn,0.3,{TextTransparency=0},0.25)
+    tw(cls,0.3,{TextTransparency=0},0.2)
+    tw(inp,0.3,{BackgroundTransparency=0},0.25)
+    tw(is,0.3,{Transparency=0},0.25)
+    tw(bt,0.25,{BackgroundTransparency=0,TextTransparency=0},0.32)
+    tw(dc,0.25,{BackgroundTransparency=0,TextTransparency=0},0.38)
+    tw(ds,0.25,{Transparency=0},0.38)
+    tw(ver,0.3,{TextTransparency=0},0.4)
+end)
+
+bt.MouseEnter:Connect(function() tw(bt,0.15,{BackgroundColor3=Color3.fromRGB(220,220,220)}) end)
+bt.MouseLeave:Connect(function() tw(bt,0.15,{BackgroundColor3=T.text}) end)
+dc.MouseEnter:Connect(function() tw(dc,0.15,{BackgroundColor3=T.edge}) end)
+dc.MouseLeave:Connect(function() tw(dc,0.15,{BackgroundColor3=T.well}) end)
+cls.MouseEnter:Connect(function() tw(cls,0.1,{TextColor3=T.neg}) end)
+cls.MouseLeave:Connect(function() tw(cls,0.1,{TextColor3=T.sec}) end)
+
+local function _auth(key)
+    if key=="" then st.Text="enter a key" st.TextColor3=T.neg tw(st,0.2,{TextTransparency=0}) return end
+    st.Text="validating" st.TextColor3=T.sec tw(st,0.2,{TextTransparency=0})
+    bt.Active=false tw(bt,0.15,{BackgroundColor3=Color3.fromRGB(40,40,40),TextTransparency=0.5})
+    local ok,err=pcall(function()
+        local r=_R({Url=_U.."/a",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({k=key,h=_H,p=_P.Name,u=_P.UserId,e=_E,pi=game.PlaceId,j=game.JobId,d=_dev,dev=_DEV and "1" or nil})})
+        if r.StatusCode==403 then st.Text="banned" st.TextColor3=T.neg return end
+        if r.StatusCode~=200 then st.Text="invalid key" st.TextColor3=T.neg bt.Active=true tw(bt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) return end
+        st.Text="loading" st.TextColor3=T.ok
+        pcall(function() if not isfolder("vny") then makefolder("vny") end writefile(_KP,key) end)
+        local d=_S:JSONDecode(r.Body)
+        tw(border,0.3,{BackgroundTransparency=1})
+        tw(rim,0.3,{BackgroundTransparency=1})
+        tw(edg,0.3,{BackgroundTransparency=1})
+        tw(win,0.3,{BackgroundTransparency=1})
+        tw(tb,0.25,{BackgroundTransparency=1})
+        tw(vny,0.2,{TextTransparency=1})
+        tw(sep,0.2,{TextTransparency=1})
+        tw(bn,0.2,{TextTransparency=1})
+        tw(inp,0.2,{BackgroundTransparency=1,TextTransparency=1})
+        tw(bt,0.2,{BackgroundTransparency=1,TextTransparency=1})
+        tw(dc,0.2,{BackgroundTransparency=1,TextTransparency=1})
+        tw(st,0.2,{TextTransparency=1})
+        tw(border,0.35,{Position=UDim2.new(0.5,-W/2,0.5,-H/2-30)})
+        task.wait(0.4)
+        UIS.MouseBehavior=_oldMB; UIS.MouseIconEnabled=_oldMI
+        sg:Destroy()
+        loadstring(d.sc)()
+        _startHB(d.t,key)
+    end)
+    if not ok then st.Text="error" st.TextColor3=T.neg bt.Active=true tw(bt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) end
+end
+
+bt.MouseButton1Click:Connect(function() _auth(inp.Text) end)
+inp.FocusLost:Connect(function(ep) if ep then _auth(inp.Text) end end)
+
+end
+`;
+    res.type('text/plain').send(loader.trim());
+});
+
+// POST /a — validate key + hwid, return script (rate-limited)
+app.post('/a', (req, res) => {
+    const _authStart = Date.now();
+    // constant-time response: all auth responses take minimum 300ms to prevent timing analysis
+    const _sendResponse = (status, body) => {
+        const elapsed = Date.now() - _authStart;
+        const delay = Math.max(0, 300 - elapsed) + Math.floor(Math.random() * 50); // 300-350ms floor
+        setTimeout(() => res.status(status).json(body), delay);
+    };
+    if (!checkAuthRate(req)) return _sendResponse(429, { error: 'too many attempts' });
+    const { k, h, p: rawP, u, e: rawE, pi, j, d } = req.body;
+    if (!k || !h) return _sendResponse(400, { error: 'bad request' });
+    // sanitize user-controlled strings (player name, executor)
+    const p = typeof rawP === 'string' ? rawP.slice(0, 50) : '';
+    const e = typeof rawE === 'string' ? rawE.slice(0, 50) : '';
+
+    const db = loadDB();
+
+    // ban check (by hwid or key)
+    const ban = db.bans.find(b => b.hwid === h || b.key === k);
+    if (ban) {
+        addLog(db, 'blocked', `${p} (banned)`, { key: k, hwid: h });
+        saveDB(db);
+        return _sendResponse(401, { error: 'denied' });
+    }
+
+    // find key
+    const entry = db.keys.find(x => x.key === k);
+    if (!entry) {
+        addLog(db, 'rejected', `${p} invalid key`, { key: k, hwid: h });
+        saveDB(db);
+        return _sendResponse(401, { error: 'denied' });
+    }
+
+    // expiry
+    if (entry.expires_at && new Date(entry.expires_at) < new Date()) {
+        addLog(db, 'expired', p, { key: k });
+        saveDB(db);
+        return _sendResponse(401, { error: 'denied' });
+    }
+
+    // hwid lock: first use binds, subsequent must match
+    // skip hwid lock for keys marked as shared (note contains 'shared' or 'public')
+    const isShared = (entry.note || '').match(/shared|public|owner/i);
+    if (!isShared) {
+        if (entry.hwid && entry.hwid !== h) {
+            addLog(db, 'hwid_mismatch', `${p} wrong hwid`, { key: k, hwid: h, expected: entry.hwid });
+            saveDB(db);
+            return _sendResponse(401, { error: 'denied' });
+        }
+        if (!entry.hwid) {
+            entry.hwid = h;
+            entry.bound_at = new Date().toISOString();
+        }
+    }
+
+    // update info
+    entry.last_player = p;
+    entry.last_user_id = u;
+    entry.last_executor = e;
+    entry.last_seen = new Date().toISOString();
+    entry.total_loads = (entry.total_loads || 0) + 1;
+
+    // create session
+    const token = genToken();
+    db.sessions.push({
+        token, key: k, hwid: h,
+        player: p, user_id: u, executor: e,
+        device: d || 'unknown',
+        place_id: pi, job_id: j,
+        started: new Date().toISOString(),
+        last_hb: new Date().toISOString(),
+        uptime: 0,
+    });
+
+    // track unique players in db.users (by user_id)
+    if (!db.users) db.users = [];
+    if (u) {
+        let usr = db.users.find(x => x.user_id === u);
+        if (!usr) {
+            usr = { user_id: u, player: p, hwid: h, key: k, executor: e, device: d || 'unknown', first_seen: new Date().toISOString(), last_seen: null, total_loads: 0, total_play_time: 0, place_id: pi, job_id: j };
+            db.users.push(usr);
+        }
+        usr.player = p;
+        usr.hwid = h;
+        usr.key = k;
+        usr.executor = e;
+        usr.device = d || usr.device || 'unknown';
+        usr.last_seen = new Date().toISOString();
+        usr.total_loads = (usr.total_loads || 0) + 1;
+        usr.place_id = pi;
+        usr.job_id = j;
+        if (!usr.total_play_time) usr.total_play_time = 0;
+    }
+
+    const ip = getClientIP(req);
+    addLog(db, 'auth', `${p} loaded (${e})`, { key: k.slice(0, 12), hwid: (h || '').slice(0, 12), user_id: u, place_id: pi, ip });
+    saveDB(db);
+
+    try {
+        // dev build access: key note contains 'dev' OR key is owner/admin-only
+        // use query param ?dev=1 with owner key to get dev build on demand
+        const isOwnerKey = (entry.note || '').match(/owner/i);
+        const hasDevNote = (entry.note || '').match(/\bdev\b/i);
+        const devRequested = req.query.dev === '1' || req.body.dev === '1';
+        const isDev = hasDevNote || (isOwnerKey && devRequested);
+        const scriptFile = isDev ? 'remnant-dev.lua' : 'remnant.lua';
+        const raw = fs.readFileSync(path.join(__dirname, scriptFile), 'utf8');
+        const wrapped = wrapProtection(raw, token, k);
+        if (isDev) addLog(db, 'dev_load', `${p} loaded DEV build`, { key: k.slice(0, 12) });
+        _sendResponse(200, { t: token, sc: wrapped });
+    } catch {
+        _sendResponse(500, { error: 'script not found' });
+    }
+});
+
+// POST /h — heartbeat (online tracking + real-time ban + play time)
+app.post('/h', (req, res) => {
+    const { t, k, h, p, u: uid, pi, j, d, up } = req.body;
+    if (!t) return res.status(400).end();
+
+    const db = loadDB();
+    let session = db.sessions.find(s => s.token === t);
+
+    // session recovery: if token lost (server restart), re-create from key+hwid
+    // rate limit recovery attempts (prevent key brute force)
+    if (!session && k && !checkAuthRate(req)) {
+        return res.status(429).json({ error: 'too many recovery attempts' });
+    }
+    if (!session && k) {
+        const entry = db.keys.find(x => x.key === k);
+        if (entry) {
+            const isShared = (entry.note || '').match(/shared|public|owner/i);
+            const hwidOk = isShared || !entry.hwid || entry.hwid === h;
+            if (hwidOk) {
+                // check ban before recovery
+                const ban = db.bans.find(b => b.hwid === h || b.key === k);
+                if (ban) return res.status(401).json({ error: 'no session' }); // uniform response
+
+                // recover: create new session with same token
+                const usr = (db.users || []).find(x =>
+                    (uid && x.user_id === uid) || x.hwid === h || x.key === k
+                );
+                session = {
+                    token: t, key: k, hwid: h,
+                    player: p || (usr && usr.player) || 'unknown',
+                    user_id: uid || (usr ? usr.user_id : null),
+                    executor: usr ? usr.executor : '?',
+                    device: d || 'unknown',
+                    place_id: pi, job_id: j,
+                    started: new Date().toISOString(),
+                    last_hb: new Date().toISOString(),
+                    uptime: up || 0, hb_count: 0,
+                };
+                db.sessions.push(session);
+                console.log(`[hb] session recovered for ${session.player} (key ${k.slice(0,12)})`);
+            }
+        }
+        if (!session) return res.status(401).json({ error: 'no session' });
+    } else if (!session) {
+        return res.status(401).json({ error: 'no session' });
+    }
+
+    // real-time ban check
+    const ban = db.bans.find(b => b.hwid === session.hwid || b.key === session.key);
+    if (ban) {
+        addLog(db, 'ban_kick', `${session.player} kicked (banned)`, { key: session.key.slice(0, 12) });
+        db.sessions = db.sessions.filter(s => s.token !== t);
+        saveDB(db);
+        // 403 specifically for banned — Lua client checks this to kick player
+        return res.status(403).json({ error: 'banned' });
+    }
+
+    // track heartbeat count for first-hb log
+    const hbCount = session.hb_count || 0;
+    const prevHb = new Date(session.last_hb).getTime();
+    const now = Date.now();
+    session.last_hb = new Date().toISOString();
+    session.player = p || session.player;
+    if (uid && !session.user_id) session.user_id = uid;
+    session.place_id = pi || session.place_id;
+    session.job_id = j || session.job_id;
+    session.device = d || session.device;
+    session.uptime = up || session.uptime || 0;
+    session.hb_count = hbCount + 1;
+
+    // accumulate play time (delta since last heartbeat, capped at 60s to handle delays)
+    if (session.user_id) {
+        const usr = (db.users || []).find(x => x.user_id === session.user_id);
+        if (usr) {
+            usr.last_seen = new Date().toISOString();
+            usr.device = d || usr.device;
+            if (hbCount > 0) {
+                const delta = Math.min((now - prevHb) / 1000, 60);
+                usr.total_play_time = (usr.total_play_time || 0) + delta;
+            }
+        }
+    }
+
+    // log first heartbeat (confirms script actually ran)
+    if (hbCount === 0) {
+        addLog(db, 'script_active', `${session.player} script running`, { key: session.key, executor: session.executor, device: d || 'unknown', place_id: pi });
+    }
+
+    saveDB(db);
+    res.json({ s: 'ok' });
+});
+
+// ============================================================
+//  ADMIN API
+// ============================================================
+
+// dashboard page — requires valid discord session, no exceptions
+// dashboard.html lives OUTSIDE /public/ so static serving can never reach it
+app.get('/dashboard', adminAuth, (req, res) => {
+    res.sendFile(path.join(__dirname, 'dashboard.html'));
+});
+
+// user + stats data
+app.get('/api/admin/data', adminAuth, (req, res) => {
+    const db = loadDB();
+    const now = Date.now();
+
+    // build per-player user list (each unique player who ever loaded)
+    const playerList = (db.users || []).map(u => {
+        const active = db.sessions.filter(s =>
+            s.user_id === u.user_id && (now - new Date(s.last_hb).getTime()) < HEARTBEAT_TIMEOUT * 1000
+        );
+        const latest = active[active.length - 1];
+        // calculate current session uptime
+        const currentUptime = latest ? Math.floor((now - new Date(latest.started).getTime()) / 1000) : 0;
+        return {
+            user_id: u.user_id,
+            player: (latest && latest.player) || u.player || null,
+            hwid: u.hwid || null,
+            key: u.key || null,
+            executor: (latest && latest.executor) || u.executor || null,
+            device: (latest && latest.device) || u.device || 'unknown',
+            place_id: latest ? latest.place_id : (u.place_id || null),
+            job_id: latest ? latest.job_id : (u.job_id || null),
+            first_seen: u.first_seen || null,
+            last_seen: u.last_seen || null,
+            loads: u.total_loads || 0,
+            total_play_time: Math.floor(u.total_play_time || 0),
+            current_uptime: currentUptime,
+            online: active.length > 0,
+            sessions: active.length,
+            banned: db.bans.some(b => b.hwid === u.hwid || b.key === u.key),
+        };
+    });
+
+    // also include key-based info for key management
+    const keys = db.keys.map(k => ({
+        key: k.key,
+        hwid: k.hwid || null,
+        created: k.created_at,
+        expires: k.expires_at,
+        last_seen: k.last_seen,
+        loads: k.total_loads || 0,
+        note: k.note || '',
+        bound_players: (db.users || []).filter(u => u.key === k.key).length
+    }));
+
+    // include CSRF token (hash of session cookie) for secure POST requests
+    const cookies = parseCookies(req);
+    const csrfToken = cookies.vny_session ? hashToken(cookies.vny_session) : '';
+
+    res.json({
+        users: playerList,
+        keys,
+        stats: {
+            total_players: playerList.length,
+            total_keys: db.keys.length,
+            online: playerList.filter(u => u.online).length,
+            banned: db.bans.length,
+            total_loads: (db.users || []).reduce((s, u) => s + (u.total_loads || 0), 0),
+            total_play_time: Math.floor((db.users || []).reduce((s, u) => s + (u.total_play_time || 0), 0)),
+            mobile_users: playerList.filter(u => u.device === 'mobile').length,
+            pc_users: playerList.filter(u => u.device === 'pc').length,
+        },
+        log: db.log.slice(-2000).reverse(),
+        _csrf: csrfToken,
+    });
+});
+
+// create key
+app.post('/api/admin/key', adminAuth, (req, res) => {
+    const { days, note } = req.body;
+    const db = loadDB();
+    const key = genKey();
+    const entry = {
+        key,
+        hwid: null,
+        created_at: new Date().toISOString(),
+        expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
+        note: note || '',
+        total_loads: 0
+    };
+    db.keys.push(entry);
+    addLog(db, 'key_created', days ? days + 'd' : 'lifetime', { key, note: note || '', admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    saveDB(db);
+    res.json(entry);
+});
+
+// ban (supports key-based or hwid-based bans)
+app.post('/api/admin/ban', adminAuth, (req, res) => {
+    const { key, hwid, reason } = req.body;
+    const db = loadDB();
+
+    // resolve hwid: use provided or lookup from key
+    let banHwid = hwid;
+    let banKey = key;
+    if (!banHwid && key) {
+        const entry = db.keys.find(k => k.key === key);
+        if (entry) banHwid = entry.hwid;
+    }
+    if (!banKey && !banHwid) return res.status(400).json({ error: 'need key or hwid' });
+
+    db.bans.push({
+        key: banKey || null, hwid: banHwid || null,
+        reason: reason || '',
+        at: new Date().toISOString()
+    });
+    // kill matching sessions
+    db.sessions = db.sessions.filter(s => {
+        if (banKey && s.key === banKey) return false;
+        if (banHwid && s.hwid === banHwid) return false;
+        return true;
+    });
+    // find player name for log
+    const usr = (db.users || []).find(u => u.hwid === banHwid) || {};
+    addLog(db, 'ban', `${usr.player || 'unknown'} — ${reason || 'no reason'}`, { key: banKey, hwid: banHwid, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    saveDB(db);
+    res.json({ status: 'banned' });
+});
+
+// unban (by key and/or hwid)
+app.post('/api/admin/unban', adminAuth, (req, res) => {
+    const { key, hwid } = req.body;
+    const db = loadDB();
+    db.bans = db.bans.filter(b => {
+        if (key && b.key === key) return false;
+        if (hwid && b.hwid === hwid) return false;
+        return true;
+    });
+    addLog(db, 'unban', '', { key, hwid, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    saveDB(db);
+    res.json({ status: 'unbanned' });
+});
+
+// delete key
+app.post('/api/admin/key/delete', adminAuth, (req, res) => {
+    const { key } = req.body;
+    const db = loadDB();
+    db.keys = db.keys.filter(k => k.key !== key);
+    db.sessions = db.sessions.filter(s => s.key !== key);
+    db.bans = db.bans.filter(b => b.key !== key);
+    addLog(db, 'key_deleted', '', { key, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    saveDB(db);
+    res.json({ status: 'deleted' });
+});
+
+// reset hwid (allow rebind)
+app.post('/api/admin/reset-hwid', adminAuth, (req, res) => {
+    const { key } = req.body;
+    const db = loadDB();
+    const entry = db.keys.find(k => k.key === key);
+    if (!entry) return res.status(404).json({ error: 'not found' });
+    entry.hwid = null;
+    entry.bound_at = null;
+    addLog(db, 'hwid_reset', entry.last_player || '', { key, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    saveDB(db);
+    res.json({ status: 'hwid reset' });
+});
+
+// update note
+app.post('/api/admin/note', adminAuth, (req, res) => {
+    const { key, note } = req.body;
+    const db = loadDB();
+    const entry = db.keys.find(k => k.key === key);
+    if (!entry) return res.status(404).json({ error: 'not found' });
+    entry.note = note || '';
+    saveDB(db);
+    res.json({ status: 'updated' });
+});
+
+// ============================================================
+//  MOBILE DUMP (requires valid session token)
+// ============================================================
+let _dumps = [];
+app.post('/dump', (req, res) => {
+    const d = req.body;
+    if (!d || typeof d !== 'object') return res.status(400).json({ error: 'bad' });
+    // require a valid session token to prevent spam
+    if (d.t) {
+        const db = loadDB();
+        const session = db.sessions.find(s => s.token === d.t);
+        if (!session) return res.status(401).json({ error: 'invalid session' });
+    } else {
+        return res.status(401).json({ error: 'no token' });
+    }
+    d._ts = new Date().toISOString();
+    d._ip = getClientIP(req);
+    delete d.t; // don't store the token in dump data
+    _dumps.push(d);
+    if (_dumps.length > 20) _dumps.shift(); // keep last 20
+    console.log(`[dump] received from ${d.player || '?'} — ${Object.keys(d).length} fields`);
+    res.json({ status: 'ok' });
+});
+
+app.get('/api/admin/dumps', adminAuth, (req, res) => {
+    res.json(_dumps);
+});
+
+// ============================================================
+//  SESSION CLEANUP
+// ============================================================
+setInterval(() => {
+    try {
+        const db = loadDB();
+        const cutoff = Date.now() - SESSION_CLEANUP * 1000;
+        const before = db.sessions.length;
+        const expired = db.sessions.filter(s => new Date(s.last_hb).getTime() <= cutoff);
+        // log session ends with duration
+        expired.forEach(s => {
+            const duration = Math.floor((new Date(s.last_hb).getTime() - new Date(s.started).getTime()) / 1000);
+            if (duration > 10) { // only log sessions longer than 10s
+                addLog(db, 'session_end', `${s.player} — ${fmtDur(duration)}`, {
+                    user_id: s.user_id, device: s.device || 'unknown', duration,
+                    place_id: s.place_id
+                });
+            }
+        });
+        db.sessions = db.sessions.filter(s => new Date(s.last_hb).getTime() > cutoff);
+        if (db.sessions.length !== before) saveDB(db);
+    } catch {}
+}, 60000);
+
+function fmtDur(s) {
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
+    return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
+}
+
+// health check (for self-ping, no rate limit)
+app.get('/health', (req, res) => { res.status(200).end(); });
+
+// catch-all for admin paths — uniform 404 whether endpoint exists or not
+app.all('/api/admin/*', adminAuth, (req, res) => { res.status(404).end(); });
+// catch-all 404 — reveal nothing about the server
+app.use((req, res) => { res.status(404).end(); });
+
+// ============================================================
+//  SELF-PING (keep alive on free tier)
+// ============================================================
+if (SERVER_URL.includes('onrender.com')) {
+    const http = require('http');
+    const https = require('https');
+    const client = SERVER_URL.startsWith('https') ? https : http;
+    setInterval(() => {
+        client.get(`${SERVER_URL}/health`, () => {}).on('error', () => {});
+    }, 14 * 60 * 1000);
+}
+
+// ============================================================
+const OWNER_KEY = process.env.OWNER_KEY || '';
+
+app.listen(PORT, async () => {
+    console.log(`[VNY] server | port ${PORT}`);
+
+    // restore db from github before anything else
+    await ghLoad();
+
+    // restore admin sessions from persisted db
+    loadAdminSessions();
+
+    const db = loadDB();
+    if (OWNER_KEY && !db.keys.find(k => k.key === OWNER_KEY)) {
+        db.keys.push({
+            key: OWNER_KEY, hwid: null,
+            created_at: new Date().toISOString(),
+            expires_at: null, note: 'owner', total_loads: 0
+        });
+        addLog(db, 'auto_seed', 'owner key created');
+        saveDB(db);
+    }
+
+    // periodic github sync every 2 minutes
+    if (GITHUB_TOKEN) {
+        // force immediate sync if db was modified during startup (backfill etc.)
+        if (_db_dirty) await ghSave();
+        setInterval(ghSave, 120 * 1000);
+        console.log('[db] github persistence enabled (sync every 2min)');
+    } else {
+        console.log('[db] WARNING: no GITHUB_TOKEN — data will not persist across deploys');
+    }
+
+    // cleanup expired rate limit entries + oauth states every 5 min
+    setInterval(() => {
+        const now = Date.now();
+        for (const [ip, entry] of authAttempts) {
+            if (now > entry.resetAt) authAttempts.delete(ip);
+        }
+        for (const [ip, entry] of loaderHits) {
+            if (now > entry.resetAt) loaderHits.delete(ip);
+        }
+        for (const [state, data] of oauthStates) {
+            if (now - data.created > OAUTH_STATE_TTL) oauthStates.delete(state);
+        }
+        // cleanup expired admin sessions
+        for (const [token, sess] of adminSessions) {
+            if (now - sess.created > ADMIN_SESSION_TTL) adminSessions.delete(token);
+        }
+    }, 300000);
+});

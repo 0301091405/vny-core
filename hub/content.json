@@ -1,0 +1,85 @@
+{
+  "key": "VNY",
+  "loadstring": "loadstring(game:HttpGet(\"https://raw.githubusercontent.com/0301091405/renv/refs/heads/main/init.lua\"))()",
+  "embeds": {
+    "welcome": {
+      "title": "VNY",
+      "description": "**welcome to VNY.**\n\nverify below to unlock the server, script access and your roles.\n\n**1.** hit **verify**\n**2.** authorize with Discord\n**3.** channels open instantly\n**4.** you get the **member** and **remnant** roles\n**5.** get the script in `#📜script`\n\none click. no waiting.",
+      "color": "#4F8DFF",
+      "footer": "VNY / verify to enter"
+    },
+    "rules": {
+      "title": "rules",
+      "description": "**1.** keep it civil. no slurs, harassment or baiting.\n**2.** no spam, ads or DM advertising.\n**3.** don't leak, crack, resell or repost content from here.\n**4.** bugs go in `#╰bugs`, help goes in `#╭support`, ideas go in `#├suggestions`.\n**5.** no nsfw, gore or scam links.\n**6.** staff have the last word. if you disagree, open a support post.",
+      "color": "#4F8DFF",
+      "footer": "VNY / rules"
+    },
+    "announcements": {
+      "title": "VNY is open",
+      "description": "welcome to VNY.\n\nscripts, updates and support live here.\n\nannouncements stay public — verify in `#╭welcome` to unlock the rest of the server and script access.",
+      "color": "#4F8DFF",
+      "footer": "VNY / announcements"
+    },
+    "status": {
+      "title": "status",
+      "description": "hub: **online**\nverify: **open**\n\nscript access is available to verified members.",
+      "color": "#3FB27F",
+      "footer": "VNY / status"
+    },
+    "script": {
+      "title": "VNY // script",
+      "description": "```lua\n{loadstring}\n```",
+      "color": "#4F8DFF",
+      "footer": "VNY / script"
+    },
+    "commands": {
+      "title": "VNY // commands",
+      "description": "every command lives here. slash commands work anywhere; replies are private to you. staff forms are in the panel buttons below.",
+      "color": "#4F8DFF",
+      "fields": [
+        {
+          "name": "everyone",
+          "value": "`/verify` — get the verified roles (instant)\n`/script` — script info + loadstring\n`/status` — hub + bot status\n`/ping` — bot latency\n`/help` — this list",
+          "inline": false
+        },
+        {
+          "name": "staff",
+          "value": "`/update` — open the changelog builder, preview and post\n`/embed [channel]` — post a custom embed\n`/announce <title> <message> [channel]` — quick announcement\n`/say <message> [channel]` — plain text post\n`/purge <count>` — clear recent messages\n`/slowmode <seconds>` — set channel slowmode\n`/lock` / `/unlock` — lock/unlock member posting\n`/stats` — member count, latency, uptime\n`/syncroles` — ensure verified members have member + remnant\n`/reload` — reload `content.json`",
+          "inline": false
+        }
+      ],
+      "footer": "VNY / commands"
+    },
+    "faq": {
+      "title": "faq",
+      "description": "read this before opening a support post.",
+      "color": "#4F8DFF",
+      "fields": [
+        {
+          "name": "where is the script?",
+          "value": "you can access the script from `#📜script`.",
+          "inline": false
+        },
+        {
+          "name": "how do i report a bug?",
+          "value": "post in `#╰bugs` with what happened and how to reproduce it.",
+          "inline": false
+        },
+        {
+          "name": "how do i get help?",
+          "value": "open a post in `#╭support`.",
+          "inline": false
+        }
+      ],
+      "footer": "VNY / faq"
+    }
+  },
+  "responses": {
+    "verify_ok": "you're verified — member and remnant roles granted. channels are open.",
+    "verify_already": "already verified — you have the member and remnant roles.",
+    "verify_fail": "couldn't add the verified roles — ping staff.",
+    "verify_only_guild": "use this inside the server.",
+    "member_only": "verify first in `#╭welcome` — one click, instant.",
+    "staff_only": "staff only."
+  }
+}

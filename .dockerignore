@@ -1,0 +1,11 @@
+node_modules
+.git
+.env
+data
+*.md
+start.bat
+supervisord.conf
+list_channels.mjs
+test-*.js
+update-*.js
+tmp_*.mjs

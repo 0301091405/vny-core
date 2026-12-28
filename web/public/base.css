@@ -1,0 +1,34 @@
+@font-face { font-family: Plex; src: url(/fonts/plex-latin.woff2) format("woff2"); font-weight: 100 700; font-display: swap; }
+@font-face { font-family: Plex; src: url(/fonts/plex-latin-ext.woff2) format("woff2"); font-weight: 100 700; font-display: swap; unicode-range: U+0100-02BA, U+1E00-1E9F, U+20A0-20C0; }
+@font-face { font-family: Chakra; src: url(/fonts/chakra-latin.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: Chakra; src: url(/fonts/chakra-latin-ext.woff2) format("woff2"); font-weight: 500; font-display: swap; unicode-range: U+0100-02BA, U+1E00-1E9F, U+20A0-20C0; }
+
+:root {
+    color-scheme: dark;
+    --deep: #0e0f11; --bg: #131416; --card: #1a1b1e; --raised: #25262a;
+    --line: rgb(236 237 240 / 8%); --line-strong: rgb(236 237 240 / 18%);
+    --text: #ecedf0; --soft: #a5a7ae; --muted: #8b8d95;
+    --accent: #3362dd; --accent-hover: #2a54c4; --mark: #4f7fe8; --link: #93b1ff;
+    --good: #4cc38a; --warn: #e2a336; --bad: #f0686c;
+    --display: Chakra, Plex, system-ui, sans-serif;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { background: var(--bg); color: var(--text); font-family: Plex, system-ui, sans-serif; font-weight: 400; }
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--link); }
+h1, h2 { font-family: var(--display); font-weight: 500; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
+/* The rhombus from the logo is the only status mark: filled is done, hollow is
+   waiting, struck through is off. */
+.state { display: inline-flex; align-items: center; gap: 8px; }
+.state::before { content: ""; width: 8px; height: 12px; flex: none; background: var(--tone, var(--muted)); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.state.good { --tone: var(--good); }
+.state.warn { --tone: var(--warn); }
+.state.bad { --tone: var(--bad); }
+.state.warn::before, .state.idle::before { clip-path: polygon(evenodd, 50% 0, 100% 50%, 50% 100%, 0 50%, 50% 0, 50% 25%, 25% 50%, 50% 75%, 75% 50%, 50% 25%); }
+.state.bad::before { clip-path: polygon(evenodd, 50% 0, 100% 50%, 50% 100%, 0 50%, 50% 0, 0 42%, 100% 42%, 100% 58%, 0 58%, 0 42%); }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
