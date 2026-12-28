@@ -267,7 +267,8 @@ async function ghSave() {
     try {
         await ensureDataBranch();
         const db = loadDB();
-        const content = Buffer.from(JSON.stringify(db, null, 2)).toString('base64');
+        if (db.log.length > 600) db.log.splice(0, db.log.length - 600);
+        const content = Buffer.from(JSON.stringify(db)).toString('base64');
         const body = { message: `db sync ${new Date().toISOString().slice(0,16)}`, content, branch: GITHUB_DB_BRANCH };
         if (_gh_sha) body.sha = _gh_sha;
         const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}`, {
@@ -318,7 +319,7 @@ function addLog(db, action, detail, meta) {
         entry.meta = cleanMeta;
     }
     db.log.push(entry);
-    if (db.log.length > 100000) db.log.splice(0, db.log.length - 100000);
+    if (db.log.length > 600) db.log.splice(0, db.log.length - 600);
 }
 
 // --- cookie helpers ---
@@ -1754,8 +1755,8 @@ app.listen(PORT, async () => {
     if (GITHUB_TOKEN) {
         // force immediate sync if db was modified during startup (backfill etc.)
         if (_db_dirty) await ghSave();
-        setInterval(ghSave, 120 * 1000);
-        console.log('[db] github persistence enabled (sync every 2min)');
+        setInterval(ghSave, 300 * 1000);
+        console.log('[db] github persistence enabled (sync every 5min)');
     } else {
         console.log('[db] WARNING: no GITHUB_TOKEN — data will not persist across deploys');
     }
