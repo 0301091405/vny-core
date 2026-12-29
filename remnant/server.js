@@ -277,6 +277,15 @@ async function ghSave() {
     if (!GITHUB_TOKEN || !_db_dirty) return;
     try {
         await ensureDataBranch();
+        if (!_gh_sha) {
+            const head = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_DB_PATH}?ref=${GITHUB_DB_BRANCH}`, {
+                headers: { 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github.v3+json' }
+            });
+            if (head.status === 200) {
+                const hd = await head.json();
+                _gh_sha = hd.sha;
+            }
+        }
         const db = loadDB();
         if (db.log.length > 600) db.log.splice(0, db.log.length - 600);
         const content = Buffer.from(JSON.stringify(db)).toString('base64');
