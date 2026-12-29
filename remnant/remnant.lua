@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.38
-    v5.38: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
+    VNY // REMNANT v5.39
+    v5.39: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1592,17 +1592,21 @@ do
                 G.last_combat_at = now
                 -- the guard was consumed: mark the window that just hit as done and
                 -- re-arm only the windows that are still ahead (Naginata phase 2 etc.)
+                local def_phase = 1
                 for _, d in pairs(G.demands) do
                     if d.win_end >= now - 0.02 then
                         if d.win_start <= now + 0.03 then
                             d.covered = true
                             d.contact = true
                             d.consumed_at = now
+                            if d.force_fresh then def_phase = 2 end
                         else
                             d.covered = false
                         end
                     end
                 end
+                S._last_deflect_phase = def_phase
+                S._last_deflect_phase_at = now
                 -- release the synthetic key right away; costs nothing after a deflect
                 if G.down then _raw_release("deflect") end
                 G.reblock_release_at = 0
@@ -2899,49 +2903,63 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
         local press_at = _counter_last_press_at
         task.spawn(function()
             local retries = 0
-            while retries < 5 do
-                task.wait(0.13)
+            local last_press = press_at
+            local next_try_at = press_at + 0.115
+            local last_reject_seen = 0
+            while retries < 6 do
+                task.wait(0.02)
                 if not still_valid() then return end
-                if tick() - press_at > 0.75 then
-                    _ctrace(fmt("  STOP retry window elapsed (t=%.0fms)", elapsed_ms()))
-                    return
-                end
-                if _counter_attack_confirmed_at >= press_at - 0.01 then
+                local now_i = tick()
+                if _counter_attack_confirmed_at >= last_press - 0.01 then
                     _ctrace(fmt("  RESULT AttackConfirmed (+%.0fms after last press, t=%.0fms)",
-                        (tick() - press_at) * 1000, elapsed_ms()))
+                        (now_i - last_press) * 1000, elapsed_ms()))
                     _counter_log("[vny-dev] COUNTER attack confirmed")
                     return
                 end
                 if _our_attack_playing() then
                     _ctrace(fmt("  RESULT attack animation started (+%.0fms after last press, t=%.0fms)",
-                        (tick() - press_at) * 1000, elapsed_ms()))
+                        (now_i - last_press) * 1000, elapsed_ms()))
                     return
                 end
-                local fresh_rej = (_counter_last_reject_at >= press_at - 0.02) and _counter_last_reject or ""
-                if fresh_rej == "STUNNED" or fresh_rej == "GUARD_BROKEN" or fresh_rej == "DODGING"
-                    or fresh_rej == "WEAPON_SHEATHED" or fresh_rej == "COMMITTED"
-                    or fresh_rej == "ALREADY_ATTACKING" then
-                    _ctrace("  STOP hard reject: " .. tostring(fresh_rej))
-                    return
-                end
-                local mc = LP.Character
-                if not mc or not alive(mc) then _ctrace("  STOP dead during retries"); return end
-                retries += 1
-                if C.smart_counter and S._smart_counter_gate then
-                    local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
-                    if not okg then
-                        _ctrace("  SMART ABORT before retry: " .. tostring(whyg))
-                        _counter_log("[vny-dev] SMART ABORT before retry (" .. tostring(whyg) .. ")")
+                local rej_new = _counter_last_reject_at >= last_press - 0.01 and _counter_last_reject_at > last_reject_seen
+                if rej_new then
+                    last_reject_seen = _counter_last_reject_at
+                    local rr = tostring(_counter_last_reject or "")
+                    if rr == "STUNNED" or rr == "GUARD_BROKEN" or rr == "DODGING"
+                        or rr == "WEAPON_SHEATHED" or rr == "COMMITTED"
+                        or rr == "ALREADY_ATTACKING" then
+                        _ctrace("  STOP hard reject: " .. rr)
                         return
                     end
+                    -- rejection = retry immediately, don't wait the full animation window
+                    next_try_at = now_i
                 end
-                face_attacker(mc)
-                _press_m1()
-                _counter_last_press_at = tick()
-                press_at = _counter_last_press_at
-                local fresh_rej2 = (_counter_last_reject_at > press_at - 0.5) and _counter_last_reject or "-"
-                _ctrace(fmt("  RETRY #%d t=%.0fms last_reject=%s", retries, elapsed_ms(), tostring(fresh_rej2)))
-                _counter_log(fmt("[vny-dev] COUNTER retry #%d t=%.0fms", retries, elapsed_ms()))
+                if now_i - _counter_fire_time > 0.9 then
+                    _ctrace(fmt("  STOP retry window elapsed (t=%.0fms)", elapsed_ms()))
+                    return
+                end
+                if now_i >= next_try_at then
+                    local mc = LP.Character
+                    if not mc or not alive(mc) then _ctrace("  STOP dead during retries"); return end
+                    if C.smart_counter and S._smart_counter_gate then
+                        local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
+                        if not okg then
+                            _ctrace("  SMART ABORT before retry: " .. tostring(whyg))
+                            _counter_log("[vny-dev] SMART ABORT before retry (" .. tostring(whyg) .. ")")
+                            return
+                        end
+                    end
+                    retries += 1
+                    face_attacker(mc)
+                    _press_m1()
+                    _counter_last_press_at = tick()
+                    last_press = _counter_last_press_at
+                    press_at = last_press
+                    next_try_at = last_press + 0.115
+                    local fresh_rej2 = (_counter_last_reject_at > last_press - 0.5) and _counter_last_reject or "-"
+                    _ctrace(fmt("  RETRY #%d t=%.0fms last_reject=%s", retries, elapsed_ms(), tostring(fresh_rej2)))
+                    _counter_log(fmt("[vny-dev] COUNTER retry #%d t=%.0fms", retries, elapsed_ms()))
+                end
             end
             _ctrace("  STOP retries exhausted")
         end)
@@ -3040,6 +3058,9 @@ do
         if block_hit and block_hit:IsA("RemoteEvent") then
             block_hit.OnClientEvent:Connect(function(attacker_name, defender_char)
                 if _is_our_defender(defender_char) then
+                    if S._counter_pending_p2 and type(attacker_name) == "string" then
+                        S._counter_pending_p2[attacker_name] = nil
+                    end
                     _npc_calibrate_attacker(attacker_name)
                 end
             end)
@@ -3050,7 +3071,7 @@ do
         _counter_log("[vny-dev] smart-counter: DeflectSuccess hooked")
         _ctrace("SETUP OK DeflectSuccess hooked")
 
-        deflect.OnClientEvent:Connect(function(attacker_name, defender_char, endlag_data, flag, timestamp)
+        deflect.OnClientEvent:Connect(function(attacker_name, defender_char, endlag_data, flag, meta)
             -- verify this is OUR deflect
             local my_char = LP.Character
             local ours = _is_our_defender(defender_char)
@@ -3078,6 +3099,128 @@ do
             end
 
             if not ours then _ctrace("  SKIP not our defender"); return end
+
+            -- Naginata multi-phase / double-hit protection:
+            -- shaft (secondary, guard damage) is non-lethal; blade (primary) is lethal.
+            -- Never counter after deflecting the shaft while the blade is still coming;
+            -- re-arm the blade guard if needed, then counter immediately after the blade parry.
+            do
+                local mp_char = nil
+                for _, ent in ipairs(S.combat_ents or {}) do
+                    if ent.char and ent.char.Name == attacker_name then mp_char = ent.char; break end
+                end
+                if not mp_char and type(attacker_name) == "string" then
+                    local horde = workspace:FindFirstChild("HordeZombies")
+                    mp_char = (horde and horde:FindFirstChild(attacker_name)) or workspace:FindFirstChild(attacker_name)
+                end
+                local last_atk = type(attacker_name) == "string" and S.last_parry_atk and S.last_parry_atk[attacker_name] or nil
+                local atk_def = nil
+                if last_atk and last_atk.weapon and last_atk.name then
+                    atk_def = ATTACK_BY_NAME[last_atk.weapon .. "." .. last_atk.name]
+                end
+                local tr_tp, tr_id, tr_spd = nil, nil, 1
+                if mp_char then
+                    local ma = get_anim and get_anim(mp_char)
+                    if ma then
+                        local ok_t, trs = pcall(ma.GetPlayingAnimationTracks, ma)
+                        if ok_t and type(trs) == "table" then
+                            local best = nil
+                            for _, tr in ipairs(trs) do
+                                local tid = tr.Animation and tr.Animation.AnimationId
+                                local tatk = tid and ATTACKS[tid]
+                                if tatk and (not atk_def or (tatk.weapon == atk_def.weapon and tatk.name == atk_def.name)) then
+                                    local ok_p, tp = pcall(function() return tr.TimePosition end)
+                                    local ok_s, sp = pcall(function() return tr.Speed end)
+                                    if ok_p and type(tp) == "number" then
+                                        local c = { atk = tatk, tp = tp, id = tid, spd = (ok_s and type(sp) == "number" and sp > 0.05) and sp or 1 }
+                                        if not best or c.tp < best.tp then best = c end
+                                    end
+                                end
+                            end
+                            if best then
+                                atk_def = best.atk; tr_tp = best.tp; tr_id = best.id; tr_spd = best.spd
+                            end
+                        end
+                    end
+                end
+                local meta_kind = type(meta) == "table" and tostring(meta.kind or "") or ""
+                local secondary_hit = (meta_kind == "secondary" or meta_kind == "secbox" or meta_kind == "shaft")
+                local final_primary = (meta_kind == "primary" or meta_kind == "blade")
+                if S._counter_pending_p2 == nil then S._counter_pending_p2 = {} end
+                local aname = tostring(attacker_name or "?")
+                local pend = S._counter_pending_p2[aname]
+                if pend and pend.until_t and now_t >= pend.until_t then
+                    S._counter_pending_p2[aname] = nil
+                    pend = nil
+                end
+                local multi_phase = atk_def ~= nil and atk_def.hit2 ~= nil
+                local def_phase = nil
+                if S._last_deflect_phase_at and (now_t - S._last_deflect_phase_at) < 0.30 then
+                    def_phase = S._last_deflect_phase
+                end
+                if def_phase == 2 then
+                    final_primary = true
+                    secondary_hit = false
+                elseif def_phase == 1 and multi_phase then
+                    secondary_hit = true
+                end
+                if multi_phase and pend and not secondary_hit and not final_primary then
+                    if tr_tp == nil or tr_tp >= (atk_def.hit2 - 0.06) then
+                        final_primary = true
+                    end
+                end
+                local future_guard = guard_future_pending and guard_future_pending(tick()) or false
+                local non_final = false
+                if multi_phase then
+                    if secondary_hit then non_final = true
+                    elseif final_primary then non_final = false
+                    elseif tr_tp and tr_tp < (atk_def.hit2 - 0.03) then non_final = true
+                    elseif future_guard then non_final = true
+                    elseif pend then non_final = false
+                    elseif tr_tp == nil then non_final = true
+                    end
+                elseif secondary_hit and not final_primary and future_guard then
+                    non_final = true
+                elseif (not atk_def) and future_guard and not final_primary then
+                    non_final = true
+                end
+                if non_final then
+                    local wend_est = now_t + 0.45
+                    if atk_def and multi_phase then
+                        local tp0 = tr_tp or atk_def.hit or 0
+                        local spd0 = tr_spd or 1
+                        local rem2 = math.max(0, (atk_def.hit2 - tp0) / spd0)
+                        local wanim_end = atk_def.hit2end or (atk_def.hit2 + 0.25)
+                        local remend = math.max(0, (wanim_end - tp0) / spd0)
+                        wend_est = now_t + remend
+                        if not future_guard and mp_char then
+                            local lead0 = math.min(PARRY_LEAD + (S._ping_s or 0), PARRY_LEAD_MAX)
+                            local kkey = "safety|" .. aname .. "|" .. tostring(math.floor((now_t + rem2) * 1000))
+                            guard_demand(kkey, now_t + rem2 - lead0, now_t + rem2, now_t + remend,
+                                aname .. "|p2safe",
+                                { char = mp_char, peak_dot = 1, attack_key = "safety|" .. aname .. "|" .. tostring(atk_def.hit2),
+                                  weapon = atk_def.weapon, anim_id = tr_id, force_fresh = true })
+                            -- stop the main combat loop from adding a duplicate p2 demand
+                            if tr_id then
+                                local tpref = tostring(mp_char) .. "|" .. tostring(tr_id) .. "|"
+                                for tk, tinf in pairs(S.tracking) do
+                                    if type(tk) == "string" and tk:sub(1, #tpref) == tpref then
+                                        tinf.phase = 2
+                                        tinf.reacted = true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    S._counter_pending_p2[aname] = { until_t = wend_est + 0.15 }
+                    _ctrace(fmt("  SKIP counter: non-final phase (secondary=%s multi=%s) lethal follow-up pending",
+                        tostring(secondary_hit), tostring(multi_phase)))
+                    return
+                end
+                if S._counter_pending_p2[aname] then
+                    S._counter_pending_p2[aname] = nil
+                end
+            end
             if guard_future_pending and guard_future_pending(tick()) then
                 _ctrace("  SKIP counter: future guard window pending (phase 2 / multi threat)")
                 return
@@ -3204,9 +3347,9 @@ do
             local pre = math.max(deflect_ready, block_ready, 0)
             local delay
             if pre <= 0 and server_delta == nil then
-                delay = COUNTER_FALLBACK_DELAY + math.random() * 0.02
+                delay = COUNTER_FALLBACK_DELAY
             else
-                delay = math.clamp(pre + 0.015 + math.random() * 0.02, 0.02, 0.85)
+                delay = math.clamp(pre + 0.004, 0.0, 0.85)
             end
 
             _counter_last_event = now
@@ -3824,19 +3967,15 @@ do
         local parry_cost = attacker_is_npc and 0 or (WEAPON_EXH_ON_PARRY[my_weapon] or 22)
         if exh + SMART_SWING_COST >= 97 then return false, "self_exhaustion" end
         if not safe_punish and not attacker_is_npc then
-            if free_gap > 0.45 then return false, "attacker_recovered" end
             local h = sc_hist(attacker_name or "?")
             if h.last > 0 and (now - h.last) > 15 then
                 h.attempts = 0; h.parried = 0
             end
             local recent_parry = h.last_parry > 0 and (now - h.last_parry) <= 10
             local rate = h.attempts > 0 and (h.parried / h.attempts) or 0
-            if recent_parry and free_gap > 0.02 then return false, "recent_parry" end
-            if h.attempts >= 2 and rate >= 0.5 and free_gap > 0.0 then return false, "parry_history" end
+            if recent_parry then return false, "recent_parry" end
+            if h.attempts >= 2 and rate >= 0.5 then return false, "parry_history" end
             if exh + SMART_SWING_COST + parry_cost >= 92 then return false, "parry_would_break" end
-            if free_gap > 0.38 and (exh + SMART_SWING_COST + parry_cost > 70) then
-                return false, "risky_window"
-            end
         end
         return true, nil, {
             weapon = my_weapon, hit_time = hit_t, busy_until = busy_until,
@@ -4057,6 +4196,7 @@ local function combat_tick()
             for tk, tinf in pairs(S.tracking) do
                 if type(tk) == "string" and tk:sub(1, #fpref) == fpref then tinf.reacted = true end
             end
+            if S._counter_pending_p2 then S._counter_pending_p2[ent.char.Name] = nil end
             if fdrop and next(G.demands) == nil then G.hold_until = 0 end
         end
 
@@ -6173,7 +6313,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.38 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.39 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6566,6 +6706,7 @@ S.conns.respawn = LP.CharacterAdded:Connect(function()
     S.arena_opp = nil; S.in_arena = false; S.in_arena_building = false
     S.arena_fighters = {}; S.arena_mode = ""; S.tracking = {}; S.pistol_windups = {}
     S.last_parry_atk = {}
+    if S._counter_pending_p2 then for k in pairs(S._counter_pending_p2) do S._counter_pending_p2[k] = nil end end
     S.my_combo_next = 1
     party_cache = {}  -- clear ally cache on respawn (team assignments may change)
     clan_cache = {}; _my_clan = nil; _my_clan_t = 0  -- clear clan cache
@@ -7546,7 +7687,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.38 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.39 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8025,4 +8166,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.38 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.39 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
