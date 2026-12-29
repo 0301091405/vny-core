@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.34
-    v5.34: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
+    VNY // REMNANT v5.35
+    v5.35: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1960,7 +1960,7 @@ local party_cache = {}   -- [char] = { v = bool, t = tick() }
 local PARTY_CACHE_TTL = 2.0
 -- hook PartyUpdated + RequestPartySync to track party in real-time
 pcall(function()
-    local cr = RS:FindFirstChild("CombatRemotes")
+    local cr = game:GetService("ReplicatedStorage"):FindFirstChild("CombatRemotes")
     if not cr then return end
     local pu = cr:FindFirstChild("PartyUpdated")
     local pd = cr:FindFirstChild("PartyDisbanded")
@@ -2636,7 +2636,8 @@ local function _npc_calibrate_attacker(attacker_name)
     if type(attacker_name) ~= "string" then return end
     local now = tick()
     for _, inf in pairs(S.tracking) do
-        if inf.npc and inf.anim_key and inf.track and inf.char and inf.char.Name == attacker_name then
+        if inf.npc and inf.anim_key and inf.track and inf.char and inf.char.Name == attacker_name
+            and (inf.marker_hit or ZOMBIE_KNOWN_HIT_TP[inf.anim_key]) then
             local ok, tp = pcall(function()
                 if inf.track.IsPlaying == true then return inf.track.TimePosition end
                 return nil
@@ -3193,6 +3194,7 @@ local ENTRANCE_WAYPOINTS = {
 
 -- request collection state from server
 pcall(function()
+    local RS = game:GetService("ReplicatedStorage")
     local cr = RS:FindFirstChild("CombatRemotes")
     if not cr then return end
     local sync_re = cr:FindFirstChild("LoreCollectionSync")
@@ -3206,7 +3208,7 @@ pcall(function()
                 end
                 S.lore_sync_done = true
                 local n = 0; for _ in pairs(S.lore_collected) do n += 1 end
-                dbg(fmt("lore: server synced %d/%d collected", n, LORE_TOTAL))
+                dbg(fmt("lore: server synced %d collected", n))
             end
         end)
     end
@@ -3214,7 +3216,7 @@ pcall(function()
         coll_re.OnClientEvent:Connect(function(key, reward)
             S.lore_collected[key] = true
             local n = 0; for _ in pairs(S.lore_collected) do n += 1 end
-            dbg(fmt("lore: collected '%s' (+%d) — %d/%d", tostring(key), reward or 0, n, LORE_TOTAL))
+            dbg(fmt("lore: collected '%s' (+%d) - %d total", tostring(key), reward or 0, n))
         end)
     end
     if req_re then
@@ -3497,7 +3499,8 @@ local function combat_tick()
         local prev_hp = S._last_hp or hp
         if hp < prev_hp - 0.5 then
             for _, inf in pairs(S.tracking) do
-                if inf.npc and inf.anim_key and inf.track then
+                if inf.npc and inf.anim_key and inf.track
+                    and (inf.marker_hit or ZOMBIE_KNOWN_HIT_TP[inf.anim_key]) then
                     local ok_tp, tp = pcall(function() return inf.track.TimePosition end)
                     if ok_tp then _npc_record_hit(inf.anim_key, tp) end
                 end
@@ -3659,8 +3662,9 @@ local function combat_tick()
 
             local atk = ATTACKS[id]
             if not atk then
-                -- NPC / zombie parry: non-player entities use learned hit timing
-                if _is_npc and parry_ok then
+                -- NPC / zombie parry: only real attack animations (hitStart marker) are parried.
+                -- Draw / block / dodge / flinch / emote / other one-shots must never press guard.
+                if _is_npc and parry_ok and not NON_COMBAT[id] and not FEINTS[id] and not SHEATHED_ANIMS[id] then
                     local ntp = track.TimePosition
                     local nspd = track.Speed
                     local nlen = track.Length
@@ -3689,18 +3693,17 @@ local function combat_tick()
                                 prev_ntp = -1,
                             }
                             S.tracking[nkey] = ninf
-                            if _is_zombie then
-                                pcall(function()
-                                    ninf._marker_conn = track:GetMarkerReachedSignal("hitStart"):Connect(function()
-                                        if ninf.track ~= track then return end
-                                        ninf.marker_hit = true
-                                        ninf.marker_tp = track.TimePosition
-                                        if (track.TimePosition or 0) > 0.02 then
-                                            _npc_marker_tp[ninf.anim_key] = track.TimePosition
-                                        end
-                                    end)
+                            pcall(function()
+                                ninf._marker_conn = track:GetMarkerReachedSignal("hitStart"):Connect(function()
+                                    if ninf.track ~= track then return end
+                                    ninf.marker_hit = true
+                                    local mtp = track.TimePosition
+                                    ninf.marker_tp = mtp
+                                    if (mtp or 0) > 0.02 then
+                                        _npc_marker_tp[ninf.anim_key] = mtp
+                                    end
                                 end)
-                            end
+                            end)
                         end
                         if ninf then
                             if ninf.prev_ntp and ninf.prev_ntp >= 0 and ntp + 0.05 < ninf.prev_ntp then
@@ -3724,7 +3727,7 @@ local function combat_tick()
                                 local hit_tp = ZOMBIE_KNOWN_HIT_TP[id] or _npc_hit_tp[ninf.anim_key] or _npc_marker_tp[ninf.anim_key]
                                 local lead_real = math.min(PARRY_LEAD + approach_boost, PARRY_LEAD_MAX)
                                 if hit_tp then
-                                    -- learned timing: one precise block just before the impact frame
+                                    -- learned timing (hitStart marker / confirmed hit): one precise block before impact
                                     local ntrig = math.max(0.02, hit_tp - lead_real * nspd)
                                     if C.npc_parry_dbg and ntp >= ntrig and not ninf._dbg_trig then
                                         ninf._dbg_trig = true
@@ -3735,7 +3738,7 @@ local function combat_tick()
                                             warn(fmt("[npc-dbg] TRIGGER BLOCKED %s: %s", ent.char.Name, table.concat(why, ", ")))
                                         end
                                     end
-                                    if ntp >= ntrig and ninf.max_dot > 0.40 and facing_dot(er, mp) > 0.15 and (now - S.last_p) >= PARRY_CD then
+                                    if ntp >= ntrig and ninf.max_dot > 0.15 and (now - S.last_p) >= PARRY_CD then
                                         smooth_face(mr, er)
                                         ninf.reacted = true
                                         S.last_p = now
@@ -3747,24 +3750,9 @@ local function combat_tick()
                                             ntp * 1000, nlen * 1000, ent_dist, ninf.max_dot, ntrig * 1000))
                                     end
                                     if ntp > nlen * 0.94 then ninf.reacted = true end
-                                else
-                                    -- unknown timing: at most ONE probe per swing (no sweep spam).
-                                    -- The marker press above or this probe + the resulting hit event
-                                    -- calibrates hit_tp once (shared by all zombies via animation id),
-                                    -- then every swing uses the single precise press above.
-                                    if not ninf.probe_done and not ninf.marker_hit and ntp >= nlen * 0.50
-                                        and ninf.max_dot > 0.15 and (now - S.last_p) >= PARRY_CD then
-                                        ninf.probe_done = true
-                                        smooth_face(mr, er)
-                                        ninf.reacted = true
-                                        S.last_p = now
-                                        S.parries += 1
-                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|probe", now, now, now + 0.32, ent.char.Name .. "|probe")
-                                        dbg(fmt("NPC-PROBE %s%s ntp=%.2f/%.2f d=%.0f",
-                                            ent.char.Name, _is_zombie and " [Z]" or "", ntp, nlen, ent_dist))
-                                    end
-                                    if ntp > nlen * 0.94 then ninf.reacted = true end
                                 end
+                                -- no hitStart marker yet: wait silently, never probe blind on random anims
+                                if ntp > nlen * 0.94 then ninf.reacted = true end
                             end
                         end
                     end
@@ -5745,7 +5733,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.34 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.35 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7115,7 +7103,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.34 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.35 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7594,4 +7582,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.34 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.35 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
