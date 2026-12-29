@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.36
-    v5.36: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
+    VNY // REMNANT v5.37
+    v5.37: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -160,7 +160,7 @@ local DEFAULT_CFG = {
     skip_party     = true,
     skip_clan      = true,
     threat_strict  = false,
-    parry_visual   = true,
+    parry_visual   = false,
     anti_feint     = true,
     combo_predict  = true,
     -- safety
@@ -223,7 +223,7 @@ local load_config
 local autosave_config_tick
 do
     local CFG_PATH = "remnant_config.json"
-    local CONFIG_VERSION = 2
+    local CONFIG_VERSION = 3  -- v3: reset stale v2 defaults (parry flash off, auto features on)
     local HttpService = game:GetService("HttpService")
 
     local function deep_copy(t)
@@ -1129,6 +1129,7 @@ local function flash_parry()
 end
 
 local function flash_color(color, strength)
+    if not C.parry_visual then return end
     _ensure_flash()
     parry_flash_frame.BackgroundColor3 = color
     parry_flash_frame.BackgroundTransparency = strength or 0.7
@@ -1136,6 +1137,27 @@ local function flash_color(color, strength)
         TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
         { BackgroundTransparency = 1 }):Play()
 end
+
+-- game's own deflect vignette (PlayerGui.DeflectVignette) pulses on every deflect.
+-- keep it tied to the same "parry flash" toggle so OFF really means no screen flash.
+S.sync_parry_visual = function()
+    local pg = LP:FindFirstChild("PlayerGui")
+    local vig = pg and pg:FindFirstChild("DeflectVignette")
+    if vig then
+        local want = C.parry_visual == true
+        if vig.Enabled ~= want then pcall(function() vig.Enabled = want end) end
+    end
+    if not C.parry_visual and parry_flash_frame and parry_flash_frame.BackgroundTransparency ~= 1 then
+        pcall(function() parry_flash_frame.BackgroundTransparency = 1 end)
+    end
+end
+
+task.spawn(function()
+    while S.running do
+        S.sync_parry_visual()
+        task.wait(0.15)
+    end
+end)
 
 ------------ input ------------
 local block_release_at = 0  -- timestamp when block should release
@@ -1479,7 +1501,7 @@ local function heartbeat_block_tick(_now) end
 -- register a hit-window demand: press_at = when a fresh raise should happen,
 -- win_start/win_end = contact window of the phase (local tick()).
 local function guard_demand(key, press_at, win_start, win_end, label, opts)
-    if S.pvp_safe then return nil end
+    if not C.parry_on or S.pvp_safe then return nil end
     local now = tick()
     opts = opts or {}
     if opts.existing then opts = opts.existing end
@@ -1490,6 +1512,7 @@ local function guard_demand(key, press_at, win_start, win_end, label, opts)
         d.weapon = opts.weapon or d.weapon
         if opts.block_only then d.block_only = true end
         if opts.force_fresh then d.force_fresh = true end
+        if opts.npc then d.npc = true; d.zombie = (opts.zombie == true) end
     end
     local d = G.demands[key]
     if d then
@@ -1525,7 +1548,7 @@ end
 
 local _guard_now_seq = 0
 local function guard_request_now(win_end, label)
-    if S.pvp_safe then return nil end
+    if not C.parry_on or S.pvp_safe then return nil end
     _guard_now_seq = _guard_now_seq + 1
     local now = tick()
     return guard_demand(tostring(label) .. "|" .. tostring(_guard_now_seq), now, now,
@@ -1687,6 +1710,7 @@ end
 
 local _last_unsheathe = 0  -- prevent spamming
 local function press_unsheathe()
+    if not C.auto_unsheathe then return end
     local now = tick()
     if now - _last_unsheathe < 0.4 then return end  -- cooldown: don't spam equip
     _last_unsheathe = now
@@ -1725,6 +1749,16 @@ local function guard_tick(now)
         G.cover_abort_at = 0
         return
     end
+
+    -- drop queued NPC demands as soon as their toggle is switched off
+    local _npc_pruned = false
+    for k, d in pairs(G.demands) do
+        if d.npc and ((d.zombie and not C.zombie_parry) or ((not d.zombie) and not C.npc_parry)) then
+            G.demands[k] = nil
+            _npc_pruned = true
+        end
+    end
+    if _npc_pruned and next(G.demands) == nil then G.hold_until = 0 end
 
     local blocking = guard_poll()
     if blocking and not G.was_blocking then
@@ -3784,7 +3818,7 @@ local function combat_tick()
                                         S.last_p = now
                                         S.parries += 1
                                         local wstart = now + math.max(0, (hit_tp - ntp) / math.max(nspd, 0.05))
-                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc")
+                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc", { npc = true, zombie = _is_zombie })
                                         dbg(fmt("NPC-PARRY #%d %s%s len=%.2f @%.0f/%.0fms d=%.0f dot=%.2f trig=%.0fms",
                                             S.parries, ent.char.Name, _is_zombie and " [Z]" or "", nlen,
                                             ntp * 1000, nlen * 1000, ent_dist, ninf.max_dot, ntrig * 1000))
@@ -3916,7 +3950,8 @@ local function combat_tick()
             end
 
             -- guard-dodge: auto-dodge when exhaustion is critical (bypass parry)
-            if C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
+            -- requires the parent auto-dodge toggle as well
+            if C.dodge_on and C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
                 and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true
                 if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
@@ -5304,7 +5339,11 @@ do
     task.spawn(function()
         while S.running do
             pcall(function()
-                if C.skin_changer then tick_skin() end
+                if C.skin_changer then tick_skin()
+                elseif _vny_extras.skin_restore then
+                    _vny_extras.skin_restore = false
+                    tick_skin()
+                end
                 if C.fast_draw then tick_fast_draw() end
             end)
             task.wait(0.08)
@@ -5567,14 +5606,17 @@ local function build_menu()
     make_slider(gb_hl, "esp range", 20, 500, 10, C.esp_range, 2,
         function(v) return fmt("%dm", v) end,
         function(v) C.esp_range = v end)
-    make_toggle(gb_hl, "parry flash", C.parry_visual, 3, function(v) C.parry_visual = v end)
+    make_toggle(gb_hl, "parry flash", C.parry_visual, 3, function(v) C.parry_visual = v; S.sync_parry_visual() end)
 
     ---------- skins page ----------
     local skp = pages[3]
     local gb_skin_page = make_groupbox(skp, "skins (visual)", UDim2.new(0, 0, 0, 4), UDim2.new(1, 0, 0, content_h - 4))
     make_toggle(gb_skin_page, "visual skin changer", C.skin_changer, 0, function(v)
         C.skin_changer = v
-        if not v then for k in pairs(_vny_extras.skin_pick) do _vny_extras.skin_pick[k] = nil end end
+        if not v then
+            for k in pairs(_vny_extras.skin_pick) do _vny_extras.skin_pick[k] = nil end
+            _vny_extras.skin_restore = true
+        end
     end)
     local sk_hint = Instance.new("TextLabel")
     sk_hint.Size = UDim2.new(1, -6, 0, 16); sk_hint.BackgroundTransparency = 1
@@ -5779,7 +5821,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.36 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.37 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7098,14 +7140,17 @@ local function build_mobile_menu()
     mob_slider(vp, "esp range", 20, 500, 10, C.esp_range, 33,
         function(v) return fmt("%dm", v) end,
         function(v) C.esp_range = v end)
-    mob_toggle(vp, "parry flash", C.parry_visual, 34, function(v) C.parry_visual = v end)
+    mob_toggle(vp, "parry flash", C.parry_visual, 34, function(v) C.parry_visual = v; S.sync_parry_visual() end)
 
     ---------- skins tab ----------
     local skp = m_pages[3]
     mob_section(skp, "skins (visual)", 0)
     mob_toggle(skp, "visual skin changer", C.skin_changer, 1, function(v)
         C.skin_changer = v
-        if not v then for k in pairs(_vny_extras.skin_pick) do _vny_extras.skin_pick[k] = nil end end
+        if not v then
+            for k in pairs(_vny_extras.skin_pick) do _vny_extras.skin_pick[k] = nil end
+            _vny_extras.skin_restore = true
+        end
     end)
     mob_info(skp, "tap a weapon to open its skins (visual only)", 2, T.muted)
     _vny_extras.build_skin_accordion(skp, 10, true)
@@ -7149,7 +7194,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.36 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.37 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7628,4 +7673,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.36 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.37 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
