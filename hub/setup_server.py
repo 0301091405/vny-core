@@ -242,7 +242,7 @@ FORUM_TAGS = {
     "support": ["open", "waiting on you", "solved"],
 }
 
-SEED_ORDER = ["welcome", "rules", "announcements", "status", "commands", "script", "faq"]
+SEED_ORDER = ["welcome", "rules", "announcements", "commands", "script", "faq"]
 
 
 def plan() -> str:

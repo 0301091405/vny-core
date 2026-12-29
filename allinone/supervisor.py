@@ -40,7 +40,7 @@ def build_envs():
         for k, v in base.items():
             if k.startswith("HUB_"):
                 hub[k[len("HUB_"):]] = v
-    hub.pop("PORT", None)  # do not start the hub HTTP server; proxy owns Render PORT
+    hub["PORT"] = "10002"  # internal health server only; proxy owns Render PORT
     hub["PYTHONUNBUFFERED"] = "1"
 
     # ---- Remnant backend (Node) ----

@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { gzipSync, gunzipSync } = require('zlib');
 
 const app = express();
 app.disable('x-powered-by'); // don't reveal Express
@@ -115,14 +116,23 @@ function checkAuthRate(req) {
     return true;
 }
 
-// --- db (json file + github persistence) ---
+// --- db (json file + Supabase Storage primary, GitHub fallback) ---
 const DB_PATH = path.join(__dirname, 'data', 'db.json');
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
 const GITHUB_REPO = '0301091405/remnant-server';
 const GITHUB_DB_PATH = 'data/db.json';
 const GITHUB_DB_BRANCH = 'data'; // separate branch to avoid triggering render auto-deploy
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'remnant';
+const SUPABASE_DB_OBJECT = 'db.json.gz';
+const SYNC_MS = parseInt(process.env.DB_SYNC_MS || '300000', 10) || 300000;
+const USE_SUPABASE_STORAGE = Boolean(SUPABASE_URL && SUPABASE_SERVICE_KEY);
 let _gh_sha = null;       // tracks github file sha for updates
 let _db_dirty = false;     // true when local changes need syncing
+let _db_rev = 0;           // bumped on every saveDB so an in-flight sync cannot clear newer changes
+let _last_sync_at = 0;     // timestamp of last successful Supabase/GitHub sync or restore
+let _last_sync_error_at = 0;
 
 let _dbCache = null;
 function loadDB() {
@@ -142,6 +152,7 @@ function saveDB(db) {
     fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
     fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
     _db_dirty = true;
+    _db_rev++;
 }
 
 // load db.json from github data branch (restores data after deploy)
@@ -280,6 +291,8 @@ async function ghSave() {
             const result = await res.json();
             _gh_sha = result.content.sha;
             _db_dirty = false;
+            _last_sync_at = Date.now();
+            _last_sync_error_at = 0;
             console.log('[db] synced to github/data');
         } else if (res.status === 409) {
             console.log('[db] sha conflict, refetching...');
@@ -292,12 +305,121 @@ async function ghSave() {
                 _db_dirty = true;
             }
         } else {
+            _last_sync_error_at = Date.now();
             console.log('[db] github save failed:', res.status);
         }
     } catch (e) {
+        _last_sync_error_at = Date.now();
         console.log('[db] github save error:', e.message);
     }
 }
+
+// Restore a loaded DB object (shared by Supabase Storage path).
+function applyLoadedDb(db, sourceLabel) {
+    const _now = Date.now();
+    db.sessions = (db.sessions || []).filter(s => {
+        if (!s.last_hb) return false;
+        return (_now - new Date(s.last_hb).getTime()) < SESSION_CLEANUP * 1000;
+    });
+    if (!db.users) db.users = [];
+    let backfilled = false;
+    if (db.users.length === 0 && db.log && db.log.length > 0) {
+        const seen = new Map();
+        const authLogs = db.log.filter(l => l.action === 'auth' && l.meta && l.meta.user_id);
+        for (const l of authLogs) {
+            const uid = l.meta.user_id;
+            const player = (l.detail || '').split(' loaded ')[0] || null;
+            const executor = ((l.detail || '').match(/loaded \((.+)\)/) || [])[1] || null;
+            if (!seen.has(uid)) {
+                seen.set(uid, {
+                    user_id: uid, player, hwid: l.meta.hwid || null, key: l.meta.key || null,
+                    executor, first_seen: l.at, last_seen: l.at, total_loads: 1,
+                    place_id: l.meta.place_id || null, job_id: null
+                });
+            } else {
+                const u = seen.get(uid);
+                u.player = player || u.player;
+                u.hwid = l.meta.hwid || u.hwid;
+                u.executor = executor || u.executor;
+                u.last_seen = l.at;
+                u.total_loads++;
+                u.place_id = l.meta.place_id || u.place_id;
+            }
+        }
+        db.users = Array.from(seen.values());
+        backfilled = db.users.length > 0;
+    }
+    if (Array.isArray(db.log) && db.log.length > 600) db.log = db.log.slice(-600);
+    _dbCache = null;
+    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+    _dbCache = db;
+    if (backfilled) _db_dirty = true;
+    console.log(`[db] restored from ${sourceLabel} (${db.keys.length} keys, ${db.users.length} users, ${db.log.length} logs)`);
+}
+
+async function supabaseLoad() {
+    if (!USE_SUPABASE_STORAGE) return false;
+    try {
+        const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${SUPABASE_DB_OBJECT}`, {
+            headers: {
+                apikey: SUPABASE_SERVICE_KEY,
+                Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+                'Cache-Control': 'no-store'
+            }
+        });
+        if (!res.ok) {
+            console.log('[db] supabase restore: no object', res.status);
+            return false;
+        }
+        const gz = Buffer.from(await res.arrayBuffer());
+        const db = JSON.parse(gunzipSync(gz).toString('utf8'));
+        applyLoadedDb(db, 'supabase');
+        _last_sync_at = Date.now();
+        _last_sync_error_at = 0;
+        console.log(`[db] supabase object ${gz.length} bytes gz`);
+        return true;
+    } catch (e) {
+        console.log('[db] supabase restore failed:', e.message);
+        return false;
+    }
+}
+
+// Primary sync: gzipped JSON into Supabase Storage. Falls back to GitHub if Supabase fails.
+async function supabaseSave() {
+    if (!USE_SUPABASE_STORAGE || !_db_dirty) return;
+    const rev = _db_rev;
+    try {
+        const db = loadDB();
+        if (Array.isArray(db.log) && db.log.length > 600) db.log = db.log.slice(-600);
+        const gz = gzipSync(Buffer.from(JSON.stringify(db)), { level: 9 });
+        const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${SUPABASE_DB_OBJECT}`, {
+            method: 'POST',
+            headers: {
+                apikey: SUPABASE_SERVICE_KEY,
+                Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+                'Content-Type': 'application/octet-stream',
+                'x-upsert': 'true',
+                'Cache-Control': 'no-store'
+            },
+            body: gz
+        });
+        if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new Error(`supabase ${res.status} ${text.slice(0, 160)}`);
+        }
+        _last_sync_at = Date.now();
+        _last_sync_error_at = 0;
+        if (_db_rev === rev) _db_dirty = false;
+        console.log(`[db] synced to supabase (${gz.length} bytes gz)`);
+    } catch (e) {
+        _last_sync_error_at = Date.now();
+        console.log('[db] supabase save failed:', e.message, '- falling back to github');
+        await ghSave();
+    }
+}
+
+const syncDb = USE_SUPABASE_STORAGE ? supabaseSave : ghSave;
 
 function genKey() {
     const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
@@ -1711,6 +1833,27 @@ function fmtDur(s) {
 // health check (for self-ping, no rate limit)
 app.get('/health', (req, res) => { res.status(200).end(); });
 
+// script-system health for the external status worker (no secrets, no auth)
+app.get('/sys/remnant', (req, res) => {
+    const now = Date.now();
+    const storage = USE_SUPABASE_STORAGE ? 'supabase' : (GITHUB_TOKEN ? 'github' : 'none');
+    const age = _last_sync_at ? Math.round((now - _last_sync_at) / 1000) : null;
+    const syncError = Boolean(_last_sync_error_at && _last_sync_error_at > _last_sync_at && (now - _last_sync_error_at) < 900000);
+    const syncStale = Boolean(_db_dirty && storage !== 'none' && (!_last_sync_at || (now - _last_sync_at) > 900000));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+        ok: true,
+        service: 'remnant',
+        uptime_s: Math.round(process.uptime()),
+        storage,
+        loader_ready: fs.existsSync(path.join(__dirname, 'remnant.lua')),
+        db_dirty: _db_dirty,
+        last_sync_at: _last_sync_at ? new Date(_last_sync_at).toISOString() : null,
+        last_sync_age_s: age,
+        sync_ok: storage !== 'none' && !syncError && !syncStale
+    });
+});
+
 // catch-all for admin paths — uniform 404 whether endpoint exists or not
 app.all('/api/admin/*', adminAuth, (req, res) => { res.status(404).end(); });
 // catch-all 404 — reveal nothing about the server
@@ -1734,8 +1877,12 @@ const OWNER_KEY = process.env.OWNER_KEY || '';
 app.listen(PORT, async () => {
     console.log(`[VNY] server | port ${PORT}`);
 
-    // restore db from github before anything else
-    await ghLoad();
+    // restore db from persistent storage before anything else (Supabase first, GitHub fallback)
+    const loaded = await supabaseLoad();
+    if (!loaded) {
+        const ghLoaded = await ghLoad();
+        if (ghLoaded && USE_SUPABASE_STORAGE) _db_dirty = true;
+    }
 
     // restore admin sessions from persisted db
     loadAdminSessions();
@@ -1751,14 +1898,14 @@ app.listen(PORT, async () => {
         saveDB(db);
     }
 
-    // periodic github sync every 2 minutes
-    if (GITHUB_TOKEN) {
-        // force immediate sync if db was modified during startup (backfill etc.)
-        if (_db_dirty) await ghSave();
-        setInterval(ghSave, 300 * 1000);
-        console.log('[db] github persistence enabled (sync every 5min)');
+    // periodic persistence: Supabase Storage (gzip) primary, GitHub fallback
+    if (USE_SUPABASE_STORAGE || GITHUB_TOKEN) {
+        // force immediate sync if db was modified during startup (backfill/migration)
+        if (_db_dirty) await syncDb();
+        setInterval(syncDb, SYNC_MS);
+        console.log(`[db] persistence enabled (${USE_SUPABASE_STORAGE ? 'supabase' : 'github'}, sync every ${Math.round(SYNC_MS / 1000)}s)`);
     } else {
-        console.log('[db] WARNING: no GITHUB_TOKEN — data will not persist across deploys');
+        console.log('[db] WARNING: no persistence configured — data will not persist across deploys');
     }
 
     // cleanup expired rate limit entries + oauth states every 5 min
