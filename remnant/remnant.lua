@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.33
-    v5.33: v7301 guard engine (hold guard, reblock, instant face, naginata 2-phase), reactive auto unsheathe, pit & social fixes
+    VNY // REMNANT v5.34
+    v5.34: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -14,11 +14,11 @@
     config save/load | VNY branding
 ]]
 
------------- public build: ZERO console output, ZERO disk output ------------
+------------ public build: ZERO console output, config-only disk persistence ------------
 local warn = function() end
 local _real_warn = warn
 local print = function() end
-local writefile = function() end
+local writefile = writefile or function() end  -- config persistence only (no debug/disk trace)
 local appendfile = function() end
 local delfile = function() end
 
@@ -45,7 +45,7 @@ local CS = game:GetService("CollectionService")
 local LP = Players.LocalPlayer
 
 local VIM; pcall(function() VIM = game:GetService("VirtualInputManager") end)
-local _isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+local _isMobile = UIS.TouchEnabled and (not UIS.KeyboardEnabled or not UIS.MouseEnabled)
 
 -- game's native InputDispatcher — bypasses VIM, no layout switch
 local _inputDispatcher = nil
@@ -116,12 +116,11 @@ pcall(function()
     if not raw or #raw < 100 then return end
 
     local logo_path = "vny_icon.png"
-    writefile(logo_path, raw)
-
     local get_asset = getcustomasset or getsynasset
-    if get_asset then
+    if get_asset and type(writefile) == "function" then
+        writefile(logo_path, raw)
         VNY_LOGO_ASSET = get_asset(logo_path)
-        print("[vny] logo asset: " .. VNY_LOGO_ASSET)
+        print("[vny] logo asset: " .. tostring(VNY_LOGO_ASSET))
     end
 end)
 
@@ -151,151 +150,214 @@ local GUARD_HOSTILE_R  = 7      -- hold guard while a hostile is this close
 
 ------------ config defaults ------------
 local DEFAULT_CFG = {
-    -- combat
+    -- combat (defaults: parry + npc/zombie, anti-feint, combo predict, deflect zone)
     parry_on       = true,
-    auto_reblock   = true,   -- reblock tap after BlockImpact (fresh deflect window)
+    auto_reblock   = true,   -- internal guard engine: reblock tap after BlockImpact
     dodge_on       = false,
     auto_unsheathe = true,
-    face_enemy     = true,   -- auto-face enemy before parry/dodge
-    instant_face   = false,  -- instant snap to face attacker (obvious but 100% effective)
+    face_enemy     = true,
+    instant_face   = false,
     skip_party     = true,
-    skip_clan      = true,   -- skip clan/crew members (don't parry/dodge them)
-    threat_strict  = false,  -- strict directional gate: fewer false parries in crowded fights
-    parry_visual   = true,   -- screen flash on successful parry
-    anti_feint     = true,   -- ignore detected feint animations
-    combo_predict  = true,   -- track enemy combos and predict next attack
+    skip_clan      = true,
+    threat_strict  = false,
+    parry_visual   = true,
+    anti_feint     = true,
+    combo_predict  = true,
     -- safety
-    esp_exhaustion = true,   -- show exhaustion bars on enemies in ESP
-    guard_dodge    = false,  -- auto-dodge when guard about to break (exhaust >= threshold)
-    guard_dodge_pct = 85,    -- exhaustion % threshold for guard-dodge (50-100)
-    matchup_overlay = true,  -- show weapon range advantage/disadvantage in ESP
-    -- visual
-    parry_zone     = true,   -- draw deflect arc (210 degrees) around player
+    esp_exhaustion = true,
+    guard_dodge    = false,
+    guard_dodge_pct = 85,
+    matchup_overlay = true,
+    -- visual (ESP on, lore + fragments off)
+    parry_zone     = true,
     esp_on         = true,
     esp_players    = true,
     esp_npcs       = true,
-    esp_frags      = true,
-    esp_lore       = true,   -- red-outlined lore collectibles (100 scrap each)
-    esp_weapon     = true,   -- show weapon name under player name
+    esp_frags      = false,
+    esp_lore       = false,
+    esp_weapon     = true,
     esp_hp         = true,
     esp_dist       = true,
-    esp_range      = 200,    -- max esp draw distance
-    -- esp_ghosts removed (game no longer has ghosts)
+    esp_range      = 200,
     col_player     = {229, 72, 77},
     col_npc        = {200, 150, 50},
     col_frag       = {255, 255, 255},
-    col_lore       = {255, 50, 50},   -- red like the game's own highlight
+    col_lore       = {255, 50, 50},
     col_ally       = {76, 195, 138},
     hl_fill        = 0.82,
     hl_outline     = 0.15,
     -- system
     scan_range     = 30,
     debug          = false,
-    -- keybinds (KeyCode names, "" = no keybind)
     key_menu       = "RightShift",
     key_unhook     = "Delete",
-    key_parry      = "",  -- toggle parry on/off
-    key_dodge      = "",  -- toggle dodge on/off
-    key_esp        = "",  -- toggle esp on/off
-    key_whitelist  = "MouseButton3", -- aim at player + middle click to toggle whitelist
-    -- hud scale (auto-positioned, scroll to resize)
-    hud_visible    = true,   -- show feature list HUD
-    hud_scale      = 11,    -- text size (8-18)
+    key_parry      = "",
+    key_dodge      = "",
+    key_esp        = "",
+    key_whitelist  = "MouseButton3",
+    hud_visible    = true,
+    hud_scale      = 11,
     arena_hud_visible = true,
     arena_hud_scale = 12,
-    -- misc
-    auto_collect   = true,   -- auto-collect fragments when within pickup range
-    ignore_fragment_weight = true, -- remove fragment carry sprint slow (client-side)
-    skin_changer   = false,  -- visual weapon skin changer (client-side only)
-    no_fall_stun   = false,  -- ignore client fall stun
-    fast_draw      = false,  -- faster weapon draw (client recovery + animation speed)
-    auto_counter   = true,   -- auto counter-attack after successful deflect
-    smart_counter  = true,   -- smart: auto-calculate exhaust risk + backoff
-    counter_exh    = 65,     -- fallback exhaust limit (used when smart is off)
-    counter_backoff = 4,     -- fallback backoff seconds (used when smart is off)
-    fast_strike    = false,  -- only counter with fastest attack animation
+    -- automation
+    auto_collect   = true,
+    ignore_fragment_weight = true,
+    skin_changer   = false,
+    no_fall_stun   = false,
+    fast_draw      = false,
+    auto_counter   = true,
+    smart_counter  = true,
+    counter_exh    = 65,
+    counter_backoff = 4,
+    fast_strike    = false,
     npc_parry      = true,
     zombie_parry   = true,
-    npc_parry_dbg  = false,  -- log NPC animation details for tuning
-    whitelist      = {},     -- DisplayNames to skip (don't parry/dodge, ally color in ESP)
+    npc_parry_dbg  = false,
+    whitelist      = {},
 }
 
------------- config save/load (UNC filesystem) ------------
-local CFG_PATH = "remnant_config.json"
-local HttpService = game:GetService("HttpService")
+------------ config save/load v2 (validated, auto-load + auto-save) ------------
+local C
+local save_config
+local load_config
+local autosave_config_tick
+do
+    local CFG_PATH = "remnant_config.json"
+    local CONFIG_VERSION = 2
+    local HttpService = game:GetService("HttpService")
 
-local function deep_copy(t)
-    if type(t) ~= "table" then return t end
-    local c = {}
-    for k, v in pairs(t) do c[k] = deep_copy(v) end
-    return c
-end
+    local function deep_copy(t)
+        if type(t) ~= "table" then return t end
+        local c = {}
+        for k, v in pairs(t) do c[k] = deep_copy(v) end
+        return c
+    end
 
-local function cfg_to_save(c)
-    local s = deep_copy(c)
-    for _, k in ipairs({"col_player","col_npc","col_frag","col_lore","col_ally"}) do
-        local v = s[k]
+    local function clamp_num(key, v)
+        if key == "hud_scale" or key == "arena_hud_scale" then return math.clamp(v, 8, 18) end
+        if key == "scan_range" then return math.clamp(v, 5, 200) end
+        if key == "esp_range" then return math.clamp(v, 50, 1000) end
+        if key == "hl_fill" or key == "hl_outline" then return math.clamp(v, 0, 1) end
+        if key == "guard_dodge_pct" then return math.clamp(v, 50, 100) end
+        if key == "counter_exh" then return math.clamp(v, 0, 100) end
+        if key == "counter_backoff" then return math.clamp(v, 0, 60) end
+        return v
+    end
+
+    local function color_from_any(v, def)
         if typeof(v) == "Color3" then
-            s[k] = {math.floor(v.R*255), math.floor(v.G*255), math.floor(v.B*255)}
+            return Color3.fromRGB(math.floor(math.clamp(v.R, 0, 1) * 255 + 0.5), math.floor(math.clamp(v.G, 0, 1) * 255 + 0.5), math.floor(math.clamp(v.B, 0, 1) * 255 + 0.5))
         end
-    end
-    return s
-end
-
-local function cfg_from_load(s)
-    for _, k in ipairs({"col_player","col_npc","col_frag","col_lore","col_ally"}) do
-        local v = s[k]
         if type(v) == "table" and #v == 3 then
-            s[k] = Color3.fromRGB(v[1], v[2], v[3])
+            local r, g, b = tonumber(v[1]), tonumber(v[2]), tonumber(v[3])
+            if r and g and b and r == r and g == g and b == b then
+                return Color3.fromRGB(math.clamp(math.floor(r + 0.5), 0, 255), math.clamp(math.floor(g + 0.5), 0, 255), math.clamp(math.floor(b + 0.5), 0, 255))
+            end
+        end
+        return Color3.fromRGB(def[1], def[2], def[3])
+    end
+
+    local function sanitize(key, def, v)
+        if key == "whitelist" then
+            local list = {}
+            if type(v) == "table" then
+                for _, name in ipairs(v) do
+                    if type(name) == "string" and #name > 0 and #name <= 40 then list[#list + 1] = name end
+                    if #list >= 100 then break end
+                end
+            end
+            return list
+        end
+        if key:sub(1, 4) == "col_" then return color_from_any(v, def) end
+        if type(def) == "boolean" then
+            if type(v) == "boolean" then return v end
+            return def
+        end
+        if type(def) == "number" then
+            if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return def end
+            return clamp_num(key, v)
+        end
+        if type(def) == "string" then
+            if type(v) == "string" and #v <= 64 then return v end
+            return def
+        end
+        return deep_copy(def)
+    end
+
+    local function encode_settings(c)
+        local out = {}
+        for k, v in pairs(c) do
+            if type(k) == "string" and k:sub(1, 4) == "col_" and typeof(v) == "Color3" then
+                out[k] = {math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5)}
+            elseif type(v) ~= "function" then
+                out[k] = deep_copy(v)
+            end
+        end
+        return out
+    end
+
+    function save_config(c)
+        local ok, err = pcall(function()
+            if type(writefile) ~= "function" then return end
+            writefile(CFG_PATH, HttpService:JSONEncode({ version = CONFIG_VERSION, settings = encode_settings(c) }))
+        end)
+        return ok, err
+    end
+
+    function load_config()
+        local ok, raw = pcall(function()
+            if type(readfile) == "function" and type(isfile) == "function" and isfile(CFG_PATH) then
+                return readfile(CFG_PATH)
+            end
+        end)
+        if not ok or type(raw) ~= "string" or raw == "" then return nil end
+        local okd, data = pcall(function() return HttpService:JSONDecode(raw) end)
+        if not okd or type(data) ~= "table" or data.version ~= CONFIG_VERSION or type(data.settings) ~= "table" then
+            return nil
+        end
+        local out = {}
+        for k, def in pairs(DEFAULT_CFG) do
+            out[k] = sanitize(k, def, data.settings[k])
+        end
+        return out
+    end
+
+    C = {}
+    for k, v in pairs(DEFAULT_CFG) do
+        if type(k) == "string" and k:sub(1, 4) == "col_" then
+            C[k] = Color3.fromRGB(v[1], v[2], v[3])
+        else
+            C[k] = deep_copy(v)
         end
     end
-    return s
-end
 
-local function save_config(c)
-    local ok, err = pcall(function()
-        if writefile then
-            writefile(CFG_PATH, HttpService:JSONEncode(cfg_to_save(c)))
+    local saved = load_config()
+    if saved then
+        for k, v in pairs(saved) do
+            if DEFAULT_CFG[k] ~= nil then C[k] = v end
         end
-    end)
-    return ok, err
-end
-
-local function load_config()
-    local ok, data = pcall(function()
-        if readfile and isfile and isfile(CFG_PATH) then
-            return HttpService:JSONDecode(readfile(CFG_PATH))
-        end
-    end)
-    if ok and data then return cfg_from_load(data) end
-    return nil
-end
-
------------- build live config ------------
-local C = {}
-for k, v in pairs(DEFAULT_CFG) do
-    if type(v) == "table" and #v == 3 then
-        C[k] = Color3.fromRGB(v[1], v[2], v[3])
     else
-        C[k] = v
+        -- first launch or old schema: write clean v2 defaults once
+        save_config(C)
     end
-end
-local saved = load_config()
-if saved then
-    for k, v in pairs(saved) do
-        if DEFAULT_CFG[k] ~= nil then C[k] = v end
-    end
-    -- old saved keys: weightless_fragments / featherweight -> ignore_fragment_weight
-    if saved.ignore_fragment_weight == nil then
-        if saved.featherweight ~= nil then
-            C.ignore_fragment_weight = saved.featherweight
-        elseif saved.weightless_fragments ~= nil then
-            C.ignore_fragment_weight = saved.weightless_fragments
-        end
-    end
-    print("[vny] config loaded from " .. CFG_PATH)
-end
 
+    local last_json = nil
+    local function current_json()
+        local ok, js = pcall(function() return HttpService:JSONEncode(encode_settings(C)) end)
+        if ok and type(js) == "string" then return js end
+        return nil
+    end
+    last_json = current_json()
+
+    function autosave_config_tick()
+        local cur = current_json()
+        if not cur then return end
+        if last_json == nil then last_json = cur; return end
+        if cur == last_json then return end
+        last_json = cur
+        save_config(C)
+    end
+end
 local COLOR_PRESETS = {
     { "red",    Color3.fromRGB(229, 72, 77) },
     { "green",  Color3.fromRGB(76, 195, 138) },
@@ -715,7 +777,7 @@ local function pit_pick_nearest(char_map)
     return opp
 end
 
-local function detect_arena_gui()
+local function detect_arena_gui_inner()
     local now = tick()
     if now - S.arena_check < 0.35 then return end
     S.arena_check = now
@@ -877,6 +939,49 @@ local function detect_arena_gui()
         S.arena_opp = nil
         S.arena_fighters = {}
     end
+end
+
+-- PvP-safe zones: Sewers / Tunnel / Sanctuary / Training / Cave / Church + Pit gallery.
+-- Auto-parry is disabled automatically while S.pvp_safe is true (active Pit fight exempt).
+-- Same client controller runs on PC and mobile, so zone detection is identical on both.
+local _tp_ctrl_ref = nil
+local _tp_ctrl_next_try = 0
+local function update_pvp_safe()
+    local now = tick()
+    local safe = (S.in_arena_building == true and S.in_arena ~= true)
+    if LP:GetAttribute("IsInTrainingZone") == true then safe = true end
+    if not _tp_ctrl_ref and now >= _tp_ctrl_next_try then
+        _tp_ctrl_next_try = now + 1.0
+        pcall(function()
+            local ps = LP:FindFirstChild("PlayerScripts")
+            local ctrl = ps and ps:FindFirstChild("Controllers")
+            local inst = ctrl and ctrl:FindFirstChild("TeleportController")
+            if inst then _tp_ctrl_ref = require(inst) end
+        end)
+    end
+    local zone = nil
+    if _tp_ctrl_ref and _tp_ctrl_ref.GetCurrentZone then
+        pcall(function()
+            -- GetCurrentZone(false) = settled current zone; (true) = transit destination.
+            zone = _tp_ctrl_ref.GetCurrentZone(false)
+            if (type(zone) ~= "string" or zone == "") and _tp_ctrl_ref.GetCurrentZone then
+                local dst = _tp_ctrl_ref.GetCurrentZone(true)
+                if type(dst) == "string" and dst ~= "" and _tp_ctrl_ref.IsInTransit and _tp_ctrl_ref.IsInTransit() then
+                    zone = dst
+                end
+            end
+        end)
+    end
+    if type(zone) == "string" and zone ~= "" then
+        S.current_zone = zone
+        if zone ~= "City" then safe = true end
+    end
+    S.pvp_safe = safe
+end
+
+local function detect_arena_gui()
+    detect_arena_gui_inner()
+    update_pvp_safe()
 end
 
 ------------ threat + weapon state ------------
@@ -1179,12 +1284,8 @@ do
     end)
 end
 
-local function gtrace(_msg) end
-local function _gdbg(msg)
-    if C.debug then dbg("[guard] " .. tostring(msg)) end
-end
-
 local G = {
+    trace_lines = {},
     down = false, down_at = 0, up_at = 0,
     blocking = false, was_blocking = false, raised_at = 0,
     deflect_at = 0, deflect_block_ready = 0,
@@ -1201,7 +1302,13 @@ local G = {
     focus_press_at = 0,
     cover_abort_at = 0,
     tap_key = nil,
+    path = nil, touch_btn = nil,
 }
+
+local function gtrace(_msg) end
+local function _gdbg(msg)
+    if C.debug then dbg("[guard] " .. tostring(msg)) end
+end
 
 -- attacker aim tracking: a swing that turns away before contact must never
 -- raise the guard (bait exploit: whiff-parry -> held guard -> exhaustion drain)
@@ -1241,6 +1348,7 @@ local function _guard_note_look(char, now)
     end
     return dot, st.spin or 0
 end
+
 
 -- true only if the swing is still aimed at us (or is a real spin / wide sweep)
 local function guard_aim_ok(d, now)
@@ -1296,13 +1404,24 @@ end
 
 local function _raw_release(reason)
     if not G.down then return end
-    if _isMobile and _inputDispatcher then
+    local path = G.path
+    if path == "disp" and _inputDispatcher then
+        pcall(function() _inputDispatcher.Touch("Block", false) end)
+    elseif path == "mob" and G.touch_btn and mob_touch_up then
+        pcall(function() mob_touch_up(G.touch_btn, T_BLOCK) end)
+    elseif path == "vim" and VIM then
+        pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
+    elseif path == "evt" and mouse2release then
+        pcall(mouse2release)
+    elseif _isMobile and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Block", false) end)
     elseif VIM then
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
     elseif mouse2release then
         pcall(mouse2release)
     end
+    G.path = nil
+    G.touch_btn = nil
     G.down = false
     G.up_at = tick()
     G.last_release_reason = reason or ""
@@ -1312,13 +1431,21 @@ end
 local function press_block(reason)
     if G.down then return end
     guard_unblock_native()
+    G.path = nil
     if _isMobile and _inputDispatcher then
+        G.path = "disp"
         pcall(function() _inputDispatcher.Touch("Block", true) end)
+    elseif _isMobile and _mob and _mob.block and mob_touch_down then
+        G.path = "mob"
+        G.touch_btn = _mob.block
+        pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
     elseif VIM then
         -- clear a stale right button state, then press
+        G.path = "vim"
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
     elseif mouse2press then
+        G.path = "evt"
         pcall(mouse2press)
     end
     G.down = true
@@ -1345,6 +1472,7 @@ local function heartbeat_block_tick(_now) end
 -- register a hit-window demand: press_at = when a fresh raise should happen,
 -- win_start/win_end = contact window of the phase (local tick()).
 local function guard_demand(key, press_at, win_start, win_end, label, opts)
+    if S.pvp_safe then return nil end
     local now = tick()
     opts = opts or {}
     if opts.existing then opts = opts.existing end
@@ -1390,6 +1518,7 @@ end
 
 local _guard_now_seq = 0
 local function guard_request_now(win_end, label)
+    if S.pvp_safe then return nil end
     _guard_now_seq = _guard_now_seq + 1
     local now = tick()
     return guard_demand(tostring(label) .. "|" .. tostring(_guard_now_seq), now, now,
@@ -1555,6 +1684,10 @@ local function press_unsheathe()
         end)
         return
     end
+    if _isMobile and _mob and _mob.equip and mob_tap then
+        pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
+        return
+    end
     if VIM then
         VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
         task.delay(0.08, function()
@@ -1567,8 +1700,8 @@ end
 
 -- called every frame from combat_tick (also twice: before/after demand registration)
 local function guard_tick(now)
-    if not C.parry_on then
-        if G.down then _raw_release("parry_off") end
+    if not C.parry_on or S.pvp_safe then
+        if G.down then _raw_release(S.pvp_safe and "pvp_safe" or "parry_off") end
         G.hold_until = 0
         for k in pairs(G.demands) do G.demands[k] = nil end
         G.reblock_release_at = 0
@@ -1804,6 +1937,10 @@ local function press_dodge()
                 pcall(function() _inputDispatcher.Touch("Dodge", false) end)
             end)
         end)
+        return
+    end
+    if _isMobile and _mob and _mob.dodge and mob_tap then
+        pcall(function() mob_tap(_mob.dodge, T_DODGE) end)
         return
     end
     if VIM then
@@ -3380,7 +3517,8 @@ local function combat_tick()
     S._face_focus = nil
     guard_tick(now)
 
-    if not C.parry_on and not C.dodge_on then return end
+    local parry_ok = C.parry_on and not S.pvp_safe
+    if not parry_ok and not C.dodge_on then return end
 
     -- cache sheathed state once per frame (not per entity)
     local sheathed_this_frame = C.auto_unsheathe and is_weapon_sheathed() or false
@@ -3409,7 +3547,7 @@ local function combat_tick()
     --   impact_time = hitStart_min - net_delay + dist/proj_speed (from our receive time)
     --   deflect_center = DEFLECT_WINDOW / 2 = 0.09
     --   net_delay estimate = 0.08s (one-way server→client)
-    if C.parry_on then
+    if parry_ok then
         for char, wu in pairs(S.pistol_windups) do
             if wu.parried then continue end
             local elapsed = now - wu.time
@@ -3522,7 +3660,7 @@ local function combat_tick()
             local atk = ATTACKS[id]
             if not atk then
                 -- NPC / zombie parry: non-player entities use learned hit timing
-                if _is_npc and C.parry_on then
+                if _is_npc and parry_ok then
                     local ntp = track.TimePosition
                     local nspd = track.Speed
                     local nlen = track.Length
@@ -3703,7 +3841,8 @@ local function combat_tick()
             -- v6: predictive threat gate (will this phase reach us?)
             local cur_dot = facing_dot(er, mp)
             local gate_ok = should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit_gate, closing_speed, info.max_dot, is_dash, atk.ranged, cur_dot)
-            if gate_ok and time_to_hit_gate <= 0.85 then
+            local parry_ok = C.parry_on and not S.pvp_safe
+            if parry_ok and gate_ok and time_to_hit_gate <= 0.85 then
                 S._guard_attack_active = now
                 -- reactive auto-unsheathe: only because an attack is actually aimed at us
                 if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
@@ -3735,7 +3874,7 @@ local function combat_tick()
             end
 
             -- face focus: defer the actual CFrame snap to the most imminent attacker
-            if C.parry_on and C.face_enemy then
+            if parry_ok and C.face_enemy then
                 local snap_now = C.instant_face or (time_to_hit_gate <= FACE_SNAP_WINDOW)
                 if not S._face_focus or time_to_hit_gate < S._face_focus.t then
                     S._face_focus = { er = er, t = time_to_hit_gate, snap = snap_now }
@@ -3754,7 +3893,7 @@ local function combat_tick()
                 continue
             end
 
-            if C.parry_on then
+            if parry_ok then
                 -- v7301 guard engine: register this phase's contact window
                 local win_anim_end
                 if phase == 1 and atk.hit2 then
@@ -3830,7 +3969,7 @@ local function combat_tick()
     end
 
     -- v6: snap/lerp face to the most imminent attacker, then process new demands
-    if S._face_focus and C.parry_on and C.face_enemy then
+    if S._face_focus and parry_ok and C.face_enemy then
         local f = S._face_focus
         if f.snap or C.instant_face then snap_face(mr, f.er) else smooth_face(mr, f.er) end
     end
@@ -5606,7 +5745,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.33 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.34 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -5766,7 +5905,7 @@ pcall(function()
     local windup = cr:FindFirstChild("PistolShotWindup")
     if windup and windup:IsA("RemoteEvent") then
         S.conns.pistol_windup = windup.OnClientEvent:Connect(function(char, ...)
-            if not C.parry_on then return end
+            if not C.parry_on or S.pvp_safe then return end
             if typeof(char) ~= "Instance" then return end
             if char == LP.Character then return end
             -- try to identify shot type from extra args
@@ -5791,7 +5930,7 @@ pcall(function()
     local release = cr:FindFirstChild("PistolShotRelease")
     if release and release:IsA("RemoteEvent") then
         S.conns.pistol_release = release.OnClientEvent:Connect(function(char, ...)
-            if not C.parry_on then return end
+            if not C.parry_on or S.pvp_safe then return end
             if typeof(char) ~= "Instance" then return end
             if char == LP.Character then return end
             local my_char = LP.Character
@@ -5841,7 +5980,7 @@ pcall(function()
     local fired = cr:FindFirstChild("PistolShotFired")
     if fired and fired:IsA("RemoteEvent") then
         S.conns.pistol_fired = fired.OnClientEvent:Connect(function(char, ...)
-            if not C.parry_on then return end
+            if not C.parry_on or S.pvp_safe then return end
             if typeof(char) ~= "Instance" then return end
             if char == LP.Character then return end
             local my_char = LP.Character
@@ -5906,7 +6045,7 @@ pcall(function()
     local start_ev = cr:FindFirstChild("PistolShotStart")
     if start_ev and start_ev:IsA("RemoteEvent") then
         S.conns.pistol_start = start_ev.OnClientEvent:Connect(function(char, ...)
-            if not C.parry_on then return end
+            if not C.parry_on or S.pvp_safe then return end
             if typeof(char) ~= "Instance" then return end
             if char == LP.Character then return end
             -- if windup already tracked this, skip
@@ -5936,7 +6075,7 @@ pcall(function()
     local fire = cr:FindFirstChild("PistolShotFire")
     if fire and fire:IsA("RemoteEvent") then
         S.conns.pistol_fire = fire.OnClientEvent:Connect(function(char, ...)
-            if not C.parry_on then return end
+            if not C.parry_on or S.pvp_safe then return end
             if typeof(char) ~= "Instance" then return end
             if char == LP.Character then return end
             local my_char = LP.Character
@@ -6003,6 +6142,7 @@ S.conns.respawn = LP.CharacterAdded:Connect(function()
     party_cache = {}  -- clear ally cache on respawn (team assignments may change)
     clan_cache = {}; _my_clan = nil; _my_clan_t = 0  -- clear clan cache
     -- old character's combat state is gone: resync block/counter state and release held inputs
+    if force_release_block then pcall(force_release_block) end
     G.down = false
     block_release_at = 0
     _repress_at = 0
@@ -6280,7 +6420,7 @@ do
         local my_char = LP.Character
         local root = my_char and my_char:FindFirstChild("HumanoidRootPart")
         local cam = workspace.CurrentCamera
-        if not (C.parry_zone and C.parry_on and root and cam) then
+        if not (C.parry_zone and C.parry_on and not S.pvp_safe and root and cam) then
             zone_hide_all()
             return
         end
@@ -6975,7 +7115,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.33 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.34 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7433,6 +7573,13 @@ end
 
 build_hud()
 
+task.spawn(function()
+    while S.running do
+        task.wait(1.0)
+        autosave_config_tick()
+    end
+end)
+
 -- expose our unhook so the next execution can cleanly replace this instance
 do
     local env = nil
@@ -7447,4 +7594,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.33 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.34 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
