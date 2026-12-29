@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.28
-    smart counter (weapon+exhaustion aware) | auto-collect fragments | featherweight
+    VNY // REMNANT v5.29
+    smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
     whitelist flash tween fix | arena HUD plain text fix | Drawing API robust check
@@ -195,7 +195,7 @@ local DEFAULT_CFG = {
     arena_hud_scale = 12,
     -- misc
     auto_collect   = true,   -- auto-collect fragments when within pickup range
-    featherweight  = true,   -- remove fragment carry sprint slow (client-side)
+    ignore_fragment_weight = true, -- remove fragment carry sprint slow (client-side)
     skin_changer   = false,  -- visual weapon skin changer (client-side only)
     no_fall_stun   = false,  -- ignore client fall stun
     fast_draw      = false,  -- faster weapon draw (client recovery + animation speed)
@@ -275,9 +275,13 @@ if saved then
     for k, v in pairs(saved) do
         if DEFAULT_CFG[k] ~= nil then C[k] = v end
     end
-    -- v5.26 saved key alias: weightless_fragments -> featherweight
-    if saved.weightless_fragments ~= nil and saved.featherweight == nil then
-        C.featherweight = saved.weightless_fragments
+    -- old saved keys: weightless_fragments / featherweight -> ignore_fragment_weight
+    if saved.ignore_fragment_weight == nil then
+        if saved.featherweight ~= nil then
+            C.ignore_fragment_weight = saved.featherweight
+        elseif saved.weightless_fragments ~= nil then
+            C.ignore_fragment_weight = saved.weightless_fragments
+        end
     end
     print("[vny] config loaded from " .. CFG_PATH)
 end
@@ -1766,14 +1770,14 @@ task.spawn(function()
     end
 end)
 
------------- featherweight (remove fragment carry sprint slow) ------------
+------------ ignore fragment weight (remove fragment carry sprint slow) ------------
 -- Game MovementController.UpdateFragmentCount(n) feeds MovementRules.Speed:
 --   sprint speed *= 1 - min(n * FRAGMENT_SPRINT_PENALTY_PER_FRAGMENT, FRAGMENT_MAX_SPRINT_PENALTY)
 --   = 1 - min(n * 0.03, 0.6)
 -- The controller keeps that count in a module local. We mirror the real count from
 -- UpdateFragmentCount / RequestFragmentSync, and while the toggle is on we push 0
 -- into the controller; the toggle-off restores the real count.
-local apply_featherweight
+local apply_ignore_fragment_weight
 do
     local wf_mc = nil
     local wf_real_count = 0
@@ -1797,10 +1801,10 @@ do
         local mc = wf_try_require()
         if not mc then return end
         pcall(function()
-            mc.UpdateFragmentCount(C.featherweight and 0 or wf_real_count)
+            mc.UpdateFragmentCount(C.ignore_fragment_weight and 0 or wf_real_count)
         end)
     end
-    apply_featherweight = wf_push
+    apply_ignore_fragment_weight = wf_push
 
     local function wf_set_real(n)
         n = tonumber(n) or 0
@@ -1844,7 +1848,7 @@ do
         wf_bind_remotes()
         wf_push()
         while S.running do
-            if C.featherweight then
+            if C.ignore_fragment_weight then
                 local mc = wf_try_require()
                 if mc then pcall(function() mc.UpdateFragmentCount(0) end) end
             end
@@ -4835,9 +4839,9 @@ local function build_menu()
     -- automation + system
     local gb_auto = make_groupbox(mp, "automation", UDim2.new(0, 0, 0, social_h + 12), UDim2.new(0, hw, 0, content_h - social_h - 16))
     make_toggle(gb_auto, "auto collect fragments", C.auto_collect, 0, function(v) C.auto_collect = v end)
-    make_toggle(gb_auto, "featherweight", C.featherweight, 3, function(v)
-        C.featherweight = v
-        if apply_featherweight then apply_featherweight() end
+    make_toggle(gb_auto, "ignore fragment weight", C.ignore_fragment_weight, 3, function(v)
+        C.ignore_fragment_weight = v
+        if apply_ignore_fragment_weight then apply_ignore_fragment_weight() end
     end)
     make_toggle(gb_auto, "no fall stun", C.no_fall_stun, 1, function(v) C.no_fall_stun = v end)
     make_toggle(gb_auto, "faster weapon draw", C.fast_draw, 2, function(v) C.fast_draw = v end)
@@ -5019,7 +5023,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.28 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.29 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6352,9 +6356,9 @@ local function build_mobile_menu()
 
     mob_section(cfp, "automation", 10)
     mob_toggle(cfp, "auto collect fragments", C.auto_collect, 11, function(v) C.auto_collect = v end)
-    mob_toggle(cfp, "featherweight", C.featherweight, 14, function(v)
-        C.featherweight = v
-        if apply_featherweight then apply_featherweight() end
+    mob_toggle(cfp, "ignore fragment weight", C.ignore_fragment_weight, 14, function(v)
+        C.ignore_fragment_weight = v
+        if apply_ignore_fragment_weight then apply_ignore_fragment_weight() end
     end)
     mob_toggle(cfp, "no fall stun", C.no_fall_stun, 12, function(v) C.no_fall_stun = v end)
     mob_toggle(cfp, "faster weapon draw", C.fast_draw, 13, function(v) C.fast_draw = v end)
@@ -6380,7 +6384,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.28 · VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.29 · VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6721,7 +6725,7 @@ build_hud = function()
                 add("Auto Dodge", C.dodge_on)
                 add("Auto Unsheathe", C.auto_unsheathe)
                 add("Auto Collect", C.auto_collect)
-                add("Featherweight", C.featherweight)
+                add("ignore fragment weight", C.ignore_fragment_weight)
                 add("Auto Counter", C.auto_counter)
                 if C.auto_counter then
                     add("Smart Counter", C.smart_counter)
@@ -6840,4 +6844,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.28 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.29 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
