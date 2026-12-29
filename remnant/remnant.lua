@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.26
-    smart counter (weapon+exhaustion aware) | auto-collect fragments | weightless fragments
+    VNY // REMNANT v5.27
+    smart counter (weapon+exhaustion aware) | auto-collect + auto farm fragments | featherweight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
     whitelist flash tween fix | arena HUD plain text fix | Drawing API robust check
@@ -195,7 +195,9 @@ local DEFAULT_CFG = {
     arena_hud_scale = 12,
     -- misc
     auto_collect   = true,   -- auto-collect fragments when within pickup range
-    weightless_fragments = true, -- remove fragment carry sprint slow (client-side)
+    featherweight  = true,   -- remove fragment carry sprint slow (client-side)
+    auto_farm      = false,  -- farm fragments: collect -> sewer -> sell at Black Market Dealer
+    auto_farm_sell_at = 10,  -- cash out once carrying this many fragments (or when none remain nearby)
     skin_changer   = false,  -- visual weapon skin changer (client-side only)
     no_fall_stun   = false,  -- ignore client fall stun
     fast_draw      = false,  -- faster weapon draw (client recovery + animation speed)
@@ -274,6 +276,10 @@ local saved = load_config()
 if saved then
     for k, v in pairs(saved) do
         if DEFAULT_CFG[k] ~= nil then C[k] = v end
+    end
+    -- v5.26 saved key alias: weightless_fragments -> featherweight
+    if saved.weightless_fragments ~= nil and saved.featherweight == nil then
+        C.featherweight = saved.weightless_fragments
     end
     print("[vny] config loaded from " .. CFG_PATH)
 end
@@ -1762,14 +1768,14 @@ task.spawn(function()
     end
 end)
 
------------- weightless fragments (remove carry sprint slow) ------------
+------------ featherweight (remove fragment carry sprint slow) ------------
 -- Game MovementController.UpdateFragmentCount(n) feeds MovementRules.Speed:
 --   sprint speed *= 1 - min(n * FRAGMENT_SPRINT_PENALTY_PER_FRAGMENT, FRAGMENT_MAX_SPRINT_PENALTY)
 --   = 1 - min(n * 0.03, 0.6)
 -- The controller keeps that count in a module local. We mirror the real count from
 -- UpdateFragmentCount / RequestFragmentSync, and while the toggle is on we push 0
 -- into the controller; the toggle-off restores the real count.
-local apply_weightless_fragments
+local apply_featherweight
 do
     local wf_mc = nil
     local wf_real_count = 0
@@ -1793,15 +1799,16 @@ do
         local mc = wf_try_require()
         if not mc then return end
         pcall(function()
-            mc.UpdateFragmentCount(C.weightless_fragments and 0 or wf_real_count)
+            mc.UpdateFragmentCount(C.featherweight and 0 or wf_real_count)
         end)
     end
-    apply_weightless_fragments = wf_push
+    apply_featherweight = wf_push
 
     local function wf_set_real(n)
         n = tonumber(n) or 0
         if n < 0 then n = 0 end
         wf_real_count = n
+        S.frag_count = n
         wf_push()
     end
 
@@ -1839,13 +1846,482 @@ do
         wf_bind_remotes()
         wf_push()
         while S.running do
-            if C.weightless_fragments then
+            if C.featherweight then
                 local mc = wf_try_require()
                 if mc then pcall(function() mc.UpdateFragmentCount(0) end) end
             end
             task.wait(0.15)
         end
     end)
+end
+
+------------ auto farm: fragments -> sewer -> Black Market Dealer ------------
+-- Collects visible ScrapFragments, pathfinds to the nearest one, then (once
+-- carrying auto_farm_sell_at, or no fragments are left nearby) walks to the
+-- nearest tagged Sewer_Entrance, teleports to the Sewer, sells at ShopNPC
+-- (Black Market Dealer) via FragmentCashOutRequest, and returns through the
+-- Sewer_Exit ladder.
+local apply_auto_farm
+do
+    local PFS = game:GetService("PathfindingService")
+    local RS = game:GetService("ReplicatedStorage")
+    local cr = RS:FindFirstChild("CombatRemotes")
+    local collect_remote = _frag_collect_remote or (cr and cr:FindFirstChild("FragmentCollectRequest"))
+    local cash_req = cr and cr:FindFirstChild("FragmentCashOutRequest")
+    local cash_resp = cr and cr:FindFirstChild("FragmentCashOutResponse")
+    local tele_enter = cr and cr:FindFirstChild("TeleportEnterRequest")
+    local tele_exit = cr and cr:FindFirstChild("TeleportExitRequest")
+    local tele_done = cr and cr:FindFirstChild("TeleportComplete")
+
+    local AF = {
+        zone = nil,
+        last_enter = 0, last_exit = 0, last_cash = 0, last_collect = 0,
+        cash_wait = nil, cash_reply = nil,
+        blacklist = {}, empty_since = 0, patrol_at = 0,
+        dealer_model = nil, was_on = false,
+    }
+
+    if cash_resp and cash_resp.OnClientEvent then
+        S.conns.af_cash = cash_resp.OnClientEvent:Connect(function(ok, msg, id)
+            if AF.cash_wait and tostring(id) == AF.cash_wait.id then
+                AF.cash_reply = { ok = ok, msg = tostring(msg or ""), at = tick() }
+            end
+        end)
+    end
+    if tele_done and tele_done.OnClientEvent then
+        S.conns.af_tele = tele_done.OnClientEvent:Connect(function(zone, err)
+            if not err and type(zone) == "string" then AF.zone = zone end
+        end)
+    end
+
+    local function af_root()
+        local char = LP.Character
+        if not char then return nil end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if hum and root then return char, hum, root end
+        return nil
+    end
+
+    local function af_set_sprint(on)
+        if on == AF.sprinting then return end
+        AF.sprinting = on
+        if _isMobile and _inputDispatcher then
+            pcall(function() _inputDispatcher.Touch("Sprint", on) end)
+            return
+        end
+        if VIM then
+            pcall(function() VIM:SendKeyEvent(on, Enum.KeyCode.LeftShift, false, game) end)
+            return
+        end
+        if keypress and keyrelease then
+            pcall(function() if on then keypress(0xA0) else keyrelease(0xA0) end end)
+        end
+    end
+
+    local function af_stop()
+        local char, hum, root = af_root()
+        if hum and root then pcall(function() hum:MoveTo(root.Position) end) end
+        af_set_sprint(false)
+    end
+
+    local function af_sheathe()
+        if is_weapon_sheathed() then return true end
+        press_unsheathe()
+        local deadline = tick() + 0.9
+        while tick() < deadline do
+            task.wait(0.1)
+            if is_weapon_sheathed() then return true end
+        end
+        return is_weapon_sheathed()
+    end
+
+    local function af_model_pos(model)
+        if not model or not model.Parent then return nil end
+        local p = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+            or model:FindFirstChild("Head") or model:FindFirstChildWhichIsA("BasePart", true)
+        return p and p.Position or nil
+    end
+
+    local function af_dealer()
+        if AF.dealer_model and AF.dealer_model.Parent then
+            local pos = af_model_pos(AF.dealer_model)
+            if pos then return AF.dealer_model, pos end
+        end
+        local found = nil
+        pcall(function()
+            local map = workspace:FindFirstChild("Map")
+            local extra = map and map:FindFirstChild("ExtraMap")
+            local sewer = extra and extra:FindFirstChild("Sewer")
+            found = sewer and sewer:FindFirstChild("ShopNPC")
+            if not found then found = workspace:FindFirstChild("ShopNPC", true) end
+        end)
+        if found then AF.dealer_model = found end
+        return found, af_model_pos(found)
+    end
+
+    local function af_nearest_tagged(tag, from_pos)
+        local best, bestd = nil, math.huge
+        local ok, tagged = pcall(CS.GetTagged, CS, tag)
+        if ok and type(tagged) == "table" then
+            for _, p in ipairs(tagged) do
+                if p and p.Parent and (p:IsA("BasePart") or p:IsA("MeshPart")) then
+                    local d = (p.Position - from_pos).Magnitude
+                    if d < bestd then bestd = d; best = p end
+                end
+            end
+        end
+        return best, bestd
+    end
+
+    local function af_path_to(target_pos)
+        local char, hum, root = af_root()
+        if not (char and hum and root) then return nil end
+        local radius, height = 2.6, 5.2
+        pcall(function()
+            local ext = char:GetExtentsSize()
+            radius = math.max(1.5, 0.5 * math.sqrt(ext.X * ext.X + ext.Z * ext.Z))
+            height = math.max(4, ext.Y)
+        end)
+        local path = PFS:CreatePath({
+            AgentRadius = radius,
+            AgentHeight = height,
+            AgentCanJump = true,
+            AgentCanClimb = true,
+            WaypointSpacing = 4,
+        })
+        local ok = pcall(function() path:ComputeAsync(root.Position, target_pos) end)
+        if not ok then return nil end
+        local ok_status, status = pcall(function() return path.Status end)
+        if not ok_status or status ~= Enum.PathStatus.Success then return nil end
+        local ok_wps, wps = pcall(function() return path:GetWaypoints() end)
+        if ok_wps and type(wps) == "table" and #wps > 0 then return wps end
+        return nil
+    end
+
+    local function af_move_to(target_pos, tolerance, timeout, stop_fn)
+        tolerance = tolerance or 4
+        timeout = timeout or 22
+        local char, hum, root = af_root()
+        if not (char and hum and root) then return false end
+        local start_pos = root.Position
+        if (target_pos - start_pos).Magnitude <= tolerance then return true end
+        local wps = af_path_to(target_pos)
+        local direct = (wps == nil)
+        local idx = 2
+        local deadline = tick() + timeout
+        local last_pos = start_pos
+        local stuck = 0
+        local ok_reach = false
+        af_set_sprint(true)
+        while tick() < deadline do
+            if not C.auto_farm or not S.running then break end
+            if stop_fn and stop_fn() then break end
+            char, hum, root = af_root()
+            if not (char and hum and root) or hum.Health <= 0 then break end
+            if (root.Position - target_pos).Magnitude <= tolerance then ok_reach = true; break end
+            if direct then
+                hum:MoveTo(target_pos)
+                task.wait(0.08)
+                char, hum, root = af_root()
+                if not root then break end
+                if (root.Position - last_pos).Magnitude < 0.12 then
+                    stuck = stuck + 0.08
+                    if stuck >= 0.7 then
+                        pcall(function() hum.Jump = true end)
+                        stuck = 0
+                    end
+                else
+                    stuck = 0
+                    last_pos = root.Position
+                end
+            else
+                local wp = wps[idx]
+                if not wp then break end
+                local wpos = wp.Position
+                local planar = Vector3.new(wpos.X - root.Position.X, 0, wpos.Z - root.Position.Z).Magnitude
+                if planar <= 2.2 and math.abs(wpos.Y - root.Position.Y) < 6 then
+                    idx = idx + 1
+                else
+                    hum:MoveTo(wpos)
+                    if wp.Action == Enum.PathWaypointAction.Jump then
+                        pcall(function() hum.Jump = true end)
+                    end
+                    task.wait(0.08)
+                    char, hum, root = af_root()
+                    if not root then break end
+                    if (root.Position - last_pos).Magnitude < 0.12 then
+                        stuck = stuck + 0.08
+                        if stuck >= 0.7 then
+                            pcall(function() hum.Jump = true end)
+                            stuck = 0
+                        end
+                    else
+                        stuck = 0
+                        last_pos = root.Position
+                    end
+                end
+            end
+            task.wait(0.02)
+        end
+        af_set_sprint(false)
+        char, hum, root = af_root()
+        if root and (root.Position - target_pos).Magnitude <= math.max(tolerance, 5) then ok_reach = true end
+        return ok_reach
+    end
+
+    local function af_nearest_fragment(max_dist)
+        local char, hum, root = af_root()
+        if not root then return nil, math.huge end
+        local best, bestd = nil, max_dist or 240
+        local now = tick()
+        for inst in pairs(S.fragments) do
+            if is_alive(inst) and inst:IsA("BasePart") and is_frag_visible(inst) and not _frag_collected_set[inst] then
+                local bl = AF.blacklist[inst]
+                if not bl or now >= bl then
+                    local rf = _frag_rejected_set[_frag_id(inst.Position)]
+                    if not (rf and (now - rf) < 12) then
+                        local d = (inst.Position - root.Position).Magnitude
+                        if d <= bestd then bestd = d; best = inst end
+                    end
+                end
+            end
+        end
+        return best, bestd
+    end
+
+    local function af_try_collect(inst)
+        if not inst or not is_alive(inst) then return true end
+        if _frag_collected_set[inst] or not is_frag_visible(inst) then return true end
+        local char, hum, root = af_root()
+        if not root then return false end
+        if (inst.Position - root.Position).Magnitude > 9 then return false end
+        local now = tick()
+        if now - AF.last_collect >= 0.45 then
+            AF.last_collect = now
+            _press_interact()
+            if collect_remote then
+                local fid = _frag_id(inst.Position)
+                pcall(function() collect_remote:FireServer(fid) end)
+            end
+        end
+        return _frag_collected_set[inst] == true or not is_frag_visible(inst)
+    end
+
+    local function af_enter_sewer()
+        local char, hum, root = af_root()
+        if not root then return false end
+        if root.Position.Y < -80 or AF.zone == "Sewer" then return true end
+        if tick() - AF.last_enter < 1.0 then return false end
+        local part, dist = af_nearest_tagged("Sewer_Entrance", root.Position)
+        if not part then return false end
+        if dist > 5 then
+            af_sheathe()
+            af_move_to(part.Position, 4.5, 25)
+            char, hum, root = af_root()
+            if not root then return false end
+            if (root.Position - part.Position).Magnitude > 12 then return false end
+        end
+        af_stop()
+        af_sheathe()
+        AF.last_enter = tick()
+        if tele_enter then
+            pcall(function() tele_enter:FireServer("Sewer", part.Position) end)
+        else
+            _press_interact()
+        end
+        local deadline = tick() + 4.5
+        while tick() < deadline do
+            task.wait(0.15)
+            char, hum, root = af_root()
+            if root and (root.Position.Y < -80 or AF.zone == "Sewer") then
+                task.wait(0.8)
+                return true
+            end
+        end
+        return false
+    end
+
+    local function af_exit_sewer()
+        local char, hum, root = af_root()
+        if not root then return false end
+        if root.Position.Y > -80 then return true end
+        if tick() - AF.last_exit < 1.2 then return false end
+        local part, dist = af_nearest_tagged("Sewer_Exit", root.Position)
+        if not part then return false end
+        if dist > 5 then
+            af_sheathe()
+            af_move_to(part.Position, 4.5, 25)
+            char, hum, root = af_root()
+            if not root then return false end
+            if (root.Position - part.Position).Magnitude > 12 then return false end
+        end
+        af_stop()
+        AF.last_exit = tick()
+        if tele_exit then
+            pcall(function() tele_exit:FireServer("Sewer") end)
+        else
+            _press_interact()
+        end
+        local deadline = tick() + 4.5
+        while tick() < deadline do
+            task.wait(0.15)
+            char, hum, root = af_root()
+            if root and root.Position.Y > -80 then
+                task.wait(0.8)
+                return true
+            end
+        end
+        return false
+    end
+
+    local function af_sell()
+        if not cash_req then return false end
+        local char, hum, root = af_root()
+        if not root then return false end
+        local dealer, dpos = af_dealer()
+        if not dealer or not dpos then return false end
+        if (root.Position - dpos).Magnitude > 6 then
+            af_move_to(dpos, 5, 20)
+            char, hum, root = af_root()
+            if not root then return false end
+            if (root.Position - dpos).Magnitude > 11 then return false end
+        end
+        af_stop()
+        if tick() - AF.last_cash >= 1.2 then
+            local id = nil
+            pcall(function() id = HttpService:GenerateGUID(false) end)
+            id = id or tostring(tick())
+            AF.cash_wait = { id = id, at = tick() }
+            AF.cash_reply = nil
+            AF.last_cash = tick()
+            pcall(function() cash_req:FireServer(id) end)
+        end
+        local deadline = tick() + 2.5
+        while tick() < deadline do
+            if AF.cash_reply then
+                local r = AF.cash_reply
+                AF.cash_wait = nil
+                AF.cash_reply = nil
+                if r.ok then
+                    task.wait(0.4)
+                    return true
+                end
+                local m = r.msg:lower()
+                if m:find("no fragments") or m:find("empty") then return true end
+                if m:find("cooldown") or m:find("wait") then
+                    task.wait(1.5)
+                    return false
+                end
+                return false
+            end
+            task.wait(0.1)
+        end
+        AF.cash_wait = nil
+        return false
+    end
+
+    local function af_patrol()
+        local char, hum, root = af_root()
+        if not root then return end
+        local t = tick()
+        local ang = (t * 0.7) % 6.283
+        local dest = root.Position + Vector3.new(math.cos(ang) * 36, 0, math.sin(ang) * 36)
+        af_move_to(dest, 6, 9)
+    end
+
+    task.spawn(function()
+        task.wait(6)
+        while S.running do
+            if not C.auto_farm then
+                if AF.was_on then
+                    AF.was_on = false
+                    af_stop()
+                end
+                task.wait(0.35)
+            else
+                AF.was_on = true
+                local char, hum, root = af_root()
+                local blocked = (not root or not hum) or hum.Health <= 0
+                    or LP:GetAttribute("DeathTransitionActive") == true
+                    or LP:GetAttribute("IsInTrainingZone") == true
+                    or LP:GetAttribute("InOpeningMenu") == true
+                    or LP:GetAttribute("ResurgenceGhost") == true
+                    or LP:GetAttribute("OnboardingActive") == true
+                if blocked then
+                    af_stop()
+                    task.wait(0.45)
+                else
+                    local in_sewer = root.Position.Y < -80
+                    local count = S.frag_count or 0
+                    if in_sewer then
+                        AF.empty_since = 0
+                        if count > 0 then
+                            af_sell()
+                        else
+                            af_exit_sewer()
+                        end
+                    elseif count >= (C.auto_farm_sell_at or 10) then
+                        af_enter_sewer()
+                    else
+                        local inst = af_nearest_fragment(240)
+                        if inst then
+                            AF.empty_since = 0
+                            local stop_fn = function()
+                                return not is_alive(inst) or not is_frag_visible(inst) or _frag_collected_set[inst] == true
+                            end
+                            af_move_to(inst.Position, 3.5, 18, stop_fn)
+                            local deadline = tick() + 2.6
+                            while tick() < deadline and C.auto_farm and not stop_fn() do
+                                local _, _, r2 = af_root()
+                                if not r2 then break end
+                                if (inst.Position - r2.Position).Magnitude > 9 then break end
+                                af_try_collect(inst)
+                                task.wait(0.2)
+                            end
+                            if not stop_fn() then
+                                local _, _, r2 = af_root()
+                                if r2 and (inst.Position - r2.Position).Magnitude > 6 then
+                                    AF.blacklist[inst] = tick() + 12
+                                else
+                                    AF.blacklist[inst] = tick() + 3
+                                end
+                            end
+                            task.wait(0.12)
+                        elseif count > 0 then
+                            if AF.empty_since == 0 then AF.empty_since = tick() end
+                            if tick() - AF.empty_since >= 2.5 then
+                                AF.empty_since = 0
+                                af_enter_sewer()
+                            else
+                                task.wait(0.3)
+                            end
+                        else
+                            if tick() - AF.patrol_at >= 8 then
+                                AF.patrol_at = tick()
+                                af_patrol()
+                            else
+                                task.wait(0.35)
+                            end
+                        end
+                    end
+                end
+                task.wait(0.1)
+            end
+        end
+        af_stop()
+    end)
+
+    function apply_auto_farm(on)
+        if not on then
+            AF.cash_wait = nil
+            af_stop()
+        else
+            AF.empty_since = 0
+            AF.blacklist = {}
+            AF.patrol_at = 0
+        end
+    end
 end
 
 local get_weapon_name  -- forward declaration (defined in weapon detection section)
@@ -4830,9 +5306,13 @@ local function build_menu()
     -- automation + system
     local gb_auto = make_groupbox(mp, "automation", UDim2.new(0, 0, 0, social_h + 12), UDim2.new(0, hw, 0, content_h - social_h - 16))
     make_toggle(gb_auto, "auto collect fragments", C.auto_collect, 0, function(v) C.auto_collect = v end)
-    make_toggle(gb_auto, "weightless fragments", C.weightless_fragments, 3, function(v)
-        C.weightless_fragments = v
-        if apply_weightless_fragments then apply_weightless_fragments() end
+    make_toggle(gb_auto, "featherweight", C.featherweight, 3, function(v)
+        C.featherweight = v
+        if apply_featherweight then apply_featherweight() end
+    end)
+    make_toggle(gb_auto, "auto farm", C.auto_farm, 4, function(v)
+        C.auto_farm = v
+        if apply_auto_farm then apply_auto_farm(v) end
     end)
     make_toggle(gb_auto, "no fall stun", C.no_fall_stun, 1, function(v) C.no_fall_stun = v end)
     make_toggle(gb_auto, "faster weapon draw", C.fast_draw, 2, function(v) C.fast_draw = v end)
@@ -5014,7 +5494,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.26 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.27 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6347,9 +6827,13 @@ local function build_mobile_menu()
 
     mob_section(cfp, "automation", 10)
     mob_toggle(cfp, "auto collect fragments", C.auto_collect, 11, function(v) C.auto_collect = v end)
-    mob_toggle(cfp, "weightless fragments", C.weightless_fragments, 14, function(v)
-        C.weightless_fragments = v
-        if apply_weightless_fragments then apply_weightless_fragments() end
+    mob_toggle(cfp, "featherweight", C.featherweight, 14, function(v)
+        C.featherweight = v
+        if apply_featherweight then apply_featherweight() end
+    end)
+    mob_toggle(cfp, "auto farm", C.auto_farm, 15, function(v)
+        C.auto_farm = v
+        if apply_auto_farm then apply_auto_farm(v) end
     end)
     mob_toggle(cfp, "no fall stun", C.no_fall_stun, 12, function(v) C.no_fall_stun = v end)
     mob_toggle(cfp, "faster weapon draw", C.fast_draw, 13, function(v) C.fast_draw = v end)
@@ -6375,7 +6859,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.26 · VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.27 · VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6716,7 +7200,8 @@ build_hud = function()
                 add("Auto Dodge", C.dodge_on)
                 add("Auto Unsheathe", C.auto_unsheathe)
                 add("Auto Collect", C.auto_collect)
-                add("Weightless Fragments", C.weightless_fragments)
+                add("Featherweight", C.featherweight)
+                add("Auto Farm", C.auto_farm)
                 add("Auto Counter", C.auto_counter)
                 if C.auto_counter then
                     add("Smart Counter", C.smart_counter)
@@ -6835,4 +7320,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.26 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.27 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
