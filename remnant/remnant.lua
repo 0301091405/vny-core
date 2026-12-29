@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.35
-    v5.35: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
+    VNY // REMNANT v5.36
+    v5.36: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1029,11 +1029,15 @@ local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit,
     local peak = max_dot or 0
     local strict = C.threat_strict
     local body_reach = reach * (strict and 0.55 or 0.62)
+    local is_nagi = (weapon == "Naginata")
     if predicted <= body_reach then
+        -- Naginata sweeps a huge arc: a late body turn must not drop the guard
+        if is_nagi then return dot_now >= -0.15 or peak >= 0.30 end
         -- point-blank: accept current facing or a hard face-through from a spin
         return dot_now >= (strict and 0.25 or 0.05) or peak >= (strict and 0.70 or 0.55)
     end
     -- outer reach: swing must be aimed at us now or have peaked straight at us
+    if is_nagi then return dot_now >= 0.08 or peak >= 0.38 end
     return dot_now >= (strict and 0.45 or 0.35) or peak >= (strict and 0.82 or 0.68)
 end
 
@@ -1359,9 +1363,12 @@ local function guard_aim_ok(d, now)
     -- HRP LookVector is NOT the weapon path. Katana swings are narrow, but
     -- Naginata sweeps a huge arc and its shaft hits while the body is turned
     -- sideways/away. Do not abort those: dot 0.08-0.12 is a normal Naginata hit.
-    local min_dot = (d.weapon == "Naginata") and -0.35 or -0.18
+    local min_dot = (d.weapon == "Naginata") and -0.45 or -0.18
     if dot >= min_dot then return true, dot, spin end
     if spin >= 200 and (d.peak_dot or 0) >= 0.40 then return true, dot, spin end
+    -- Naginata: the windup already aimed at us (peak) but the long swing turns
+    -- the body sideways before the blade/shaft arrives. Never abort an aimed sweep.
+    if d.weapon == "Naginata" and (d.peak_dot or 0) >= 0.50 then return true, dot, spin end
     if d.weapon == "Naginata" then
         local er = d.char:FindFirstChild("HumanoidRootPart")
         local me = LP.Character
@@ -1597,6 +1604,14 @@ do
                     end
                 end
                 G.last_combat_at = now
+                -- a regular block resolved this contact: stop refreshing this phase
+                for _, d in pairs(G.demands) do
+                    if d.win_start <= now + 0.03 and d.win_end >= now - 0.02
+                        and (not d.char or not attacker_name or d.char.Name == attacker_name) then
+                        d.contact = true
+                        d.covered = true
+                    end
+                end
                 if now + 0.60 > G.hold_until then G.hold_until = now + 0.60 end
                 gtrace(fmt("BLOCKIMPACT attacker=%s release=+%.0fms block=+%.0fms",
                     tostring(attacker_name), (G.bi_release - now) * 1000, (G.bi_block_until - now) * 1000))
@@ -1799,32 +1814,6 @@ local function guard_tick(now)
         end
     end
 
-    -- early refresh tap for long single-phase windows (NOT for shaft / forced phases):
-    -- release->press inside the 0.18s window = RetainGuard, extending deflect coverage.
-    if blocking and G.down and G.raised_at > 0
-        and G.reblock_release_at == 0 and G.reblock_press_at == 0
-        and G.refresh_done_for ~= G.raised_at
-        and now >= G.raised_at + 0.04 and now <= G.raised_at + 0.085 then
-        local ra = G.raised_at
-        local need_refresh = false
-        for _, d in pairs(G.demands) do
-            -- NOTE: d.covered is already true here (fresh guard coverage), so it
-            -- must NOT be excluded: the tap is exactly what extends a 0.18s
-            -- window long enough to cover late contacts (Naginata shaft/blade).
-            if not d.block_only and not d.force_fresh and not d.contact
-                and d.win_start <= ra + 0.30 and d.win_end >= ra + 0.19 then
-                need_refresh = true
-                break
-            end
-        end
-        if need_refresh then
-            G.refresh_done_for = ra
-            G.reblock_release_at = now
-            G.tap_key = nil
-            gtrace("REFRESH TAP scheduled")
-        end
-    end
-
     -- scheduled tap for a blocking demand that needs a fresh deflect window
     -- (Naginata phase 2 after shaft contact / stale held guard)
     if tap_due and blocking and now >= tap_due.press_at and now >= G.rejected_until
@@ -1837,6 +1826,36 @@ local function guard_tick(now)
                 gtrace(fmt("TAP schedule %s aim=%.2f spin=%.0f", tostring(tap_due.label), dot or 0, spin or 0))
             else
                 guard_abort_attack(tap_due.attack_key, now, "aim lost before tap")
+                G.cover_abort_at = now
+            end
+        end
+    end
+
+    -- rolling refresh tap: every block press only opens a 0.18s deflect window, while
+    -- Naginata shaft/blade contact windows can be 0.20-0.30s long (and contact can land
+    -- anywhere inside them). Re-press inside the current window (RetainGuard) until the
+    -- whole active window is covered end-to-end.
+    if blocking and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0
+        and G.tap_key == nil and now >= G.rejected_until then
+        local rf = nil
+        for _, d in pairs(G.demands) do
+            if not d.block_only and not d.contact and d.covered and d.pressed_at and d.pressed_at > 0 then
+                local cover_end = d.pressed_at + DEFLECT_WINDOW
+                if d.win_end > cover_end - 0.025
+                    and now >= d.pressed_at + 0.060
+                    and now <= cover_end - 0.050 then
+                    if not rf or d.win_end > rf.win_end then rf = d end
+                end
+            end
+        end
+        if rf then
+            local ok, dot, spin = guard_aim_ok(rf, now)
+            if ok or rf.block_only then
+                G.reblock_release_at = now
+                G.tap_key = rf.key
+                gtrace(fmt("REFRESH schedule %s aim=%.2f", tostring(rf.label), dot or 0))
+            else
+                guard_abort_attack(rf.attack_key, now, "aim lost before refresh")
                 G.cover_abort_at = now
             end
         end
@@ -1860,9 +1879,15 @@ local function guard_tick(now)
             press_block(G.tap_key and "tap_refresh" or "reblock")
             local tk = G.tap_key
             for _, d in pairs(G.demands) do
-                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.045 then
-                    if (not d.force_fresh) or tk == d.key then
-                        d.covered = true
+                if d.win_end >= now - 0.02 then
+                    if not d.covered then
+                        if d.press_at <= now + 0.045 and ((not d.force_fresh) or tk == d.key) then
+                            d.covered = true
+                            d.pressed_at = now
+                        end
+                    elseif ((not d.force_fresh) or tk == d.key)
+                        and d.win_start <= now + DEFLECT_WINDOW - 0.01 then
+                        -- every press opens a fresh 0.18s deflect window for active phases
                         d.pressed_at = now
                     end
                 end
@@ -1886,7 +1911,8 @@ local function guard_tick(now)
         elseif guard_drawn() then
             press_block("demand:" .. tostring(next_due.label))
             for _, d in pairs(G.demands) do
-                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03 and not d.force_fresh then
+                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03
+                    and ((not d.force_fresh) or d.key == next_due.key) then
                     d.covered = true
                     d.pressed_at = now
                 end
@@ -3633,6 +3659,20 @@ local function combat_tick()
                 end
             end
         end
+        if _has_feint then
+            -- feint cancels any pre-registered follow-up phase (Naginata p2 in the gap)
+            local fpref = ek .. "|"
+            local fdrop = false
+            for fk, fd in pairs(G.demands) do
+                if fd.attack_key and tostring(fd.attack_key):sub(1, #fpref) == fpref then
+                    G.demands[fk] = nil; fdrop = true
+                end
+            end
+            for tk, tinf in pairs(S.tracking) do
+                if type(tk) == "string" and tk:sub(1, #fpref) == fpref then tinf.reacted = true end
+            end
+            if fdrop and next(G.demands) == nil then G.hold_until = 0 end
+        end
 
         -- entity classification: horde zombie vs other NPC
         local _is_npc_char = not Players:GetPlayerFromCharacter(ent.char)
@@ -3847,9 +3887,15 @@ local function combat_tick()
             if tp < trigger then continue end
 
             -- feint check (pre-scanned above, O(1) lookup)
-            if phase == 1 and _has_feint then
+            if _has_feint then
                 info.reacted = true
                 S.feints += 1
+                local fkey = key .. "|" .. tostring(info.start)
+                local fdrop = false
+                for fk, fd in pairs(G.demands) do
+                    if fd.attack_key == fkey then G.demands[fk] = nil; fdrop = true end
+                end
+                if fdrop and next(G.demands) == nil then G.hold_until = 0 end
                 if C.debug then dbg("feint #" .. S.feints .. " " .. ent.char.Name) end
                 continue
             end
@@ -5733,7 +5779,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.35 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.36 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7103,7 +7149,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.35 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.36 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7582,4 +7628,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.35 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.36 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
