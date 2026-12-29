@@ -780,7 +780,7 @@ function wrapProtection(script, token, userKey) {
 
     return `do
 ${wmVars}
-local ${v.die}=function()pcall(function()game:GetService("Players").LocalPlayer:Kick("")end)end
+local ${v.die}=function()end
 local ${v.chk},_werr=pcall(function()
 
 local ${v.ls}=loadstring
@@ -910,19 +910,6 @@ ${v.hmk}=nil
 local ${v.fn},_err=${v.ls}(${v.res})
 ${v.res}=nil
 if not ${v.fn} then ${v.die}()return end
-task.spawn(function()
-while task.wait(8+${v.mt}.random()*7)do
-${v.pc}(function()
-local _cg=game:GetService(${v.sdf}(13))
-for _,c in pairs(_cg:GetChildren())do
-local n=${v.st}.lower(c.Name)
-if ${v.st}.find(n,${v.sdf}(7))or ${v.st}.find(n,${v.sdf}(8))or ${v.st}.find(n,${v.sdf}(9))or ${v.st}.find(n,${v.sdf}(10))or ${v.st}.find(n,${v.sdf}(11))then
-${v.die}()
-end
-end
-end)
-end
-end)
 ${v.fn}()
 
 end)
