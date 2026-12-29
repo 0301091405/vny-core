@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.32
-    v5.32: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
+    VNY // REMNANT v5.33
+    v5.33: v7301 guard engine (hold guard, reblock, instant face, naginata 2-phase), reactive auto unsheathe, pit & social fixes
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -128,7 +128,7 @@ end)
 ------------ constants (from CombatConfig RE) ------------
 local DEFLECT_WINDOW = 0.18
 local BLOCK_HOLD     = 0.22  -- hold = deflect window + 40ms safety, no more
-local PARRY_CD       = 0.08  -- minimal: smart block hold extends coverage anyway
+local PARRY_CD       = 0.05  -- minimal spacing between guard presses
 local DODGE_LEAD     = 0.20
 local DODGE_CD       = 0.40
 local DETECT_FRESH   = 0.18  -- wider window to catch animation starts reliably
@@ -137,14 +137,23 @@ local MAX_BLOCK_HOLD = 1.2   -- safety: force-release if block stuck longer than
 -- parry lead: block pressed this many seconds BEFORE hit arrives
 -- lower = block closer to hit = MORE post-hit deflect margin
 -- plead 0.09 → block 90ms early → 90ms of deflect AFTER hit (centered in window)
-local PARRY_LEAD     = 0.09  -- 90ms pre-hit, 90ms post-hit margin
-local PARRY_LEAD_MAX = 0.12  -- hard cap: boosts can't push past 120ms (60ms margin)
+local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hitStart
+local PARRY_LEAD_MAX = 0.09  -- hard cap
+
+-- v6 guard engine (PlaceVersion 7301 block mechanics)
+local GUARD_TAIL       = 0.12   -- keep guard held this long after the contact window closes
+local REBLOCK_GAP      = 0.03   -- release->press gap for a BlockImpact / refresh tap (RetainGuard)
+local REBLOCK_DELAY    = 0.045  -- delay after BlockImpact before the reblock tap
+local DEFLECT_ENDLAG_FALLBACK = 0.111
+local FACE_SNAP_WINDOW = 0.60   -- snap face (no lerp) when an attack lands within this time
+local GUARD_HOSTILE_R  = 7      -- hold guard while a hostile is this close
 -- GHOST_FADE removed (game no longer has ghosts)
 
 ------------ config defaults ------------
 local DEFAULT_CFG = {
     -- combat
     parry_on       = true,
+    auto_reblock   = true,   -- reblock tap after BlockImpact (fresh deflect window)
     dodge_on       = false,
     auto_unsheathe = true,
     face_enemy     = true,   -- auto-face enemy before parry/dodge
@@ -353,6 +362,28 @@ reg("104632012512604", "Pistol", "PB",     0.383, nil, nil, true)  -- point blan
 reg("131666888972439", "Pistol", "ConeR",  0.417, nil, nil, true)  -- burst right, feintable
 reg("139485821309995", "Pistol", "ConeL",  0.417, nil, nil, true)  -- burst left, feintable
 reg("117293287792270", "Pistol", "SO",     0.600, nil, nil, true)  -- standoff hold, feintable
+
+-- v7301 guard engine: exact hitEnd windows (AnimationTimingCache) for hold timing
+do
+    local ext = {
+        ["rbxassetid://97838375577779"]  = { 0.7333 },          -- Katana C1
+        ["rbxassetid://112849345610605"] = { 0.8333 },          -- Katana C2
+        ["rbxassetid://110118565334183"] = { 0.6833 },          -- Katana C3
+        ["rbxassetid://73157373022947"]  = { 0.5667 },          -- Katana C4
+        ["rbxassetid://90677144009172"]  = { 0.6667 },          -- Katana DF
+        ["rbxassetid://118922256219489"] = { 0.6500 },          -- Katana DB
+        ["rbxassetid://111079647061043"] = { 0.8000 },          -- Naginata C1
+        ["rbxassetid://84150705528312"]  = { 0.7833 },          -- Naginata C3
+        ["rbxassetid://73607084782296"]  = { 0.7000 },          -- Naginata DB
+        ["rbxassetid://140214388536474"] = { 0.7000, 1.1667 },  -- Naginata C2  (secEnd, blade hitEnd)
+        ["rbxassetid://134490218673713"] = { 0.7000, 1.2500 },  -- Naginata C4
+        ["rbxassetid://93140146184990"]  = { 0.6833, 1.1000 },  -- Naginata DF
+    }
+    for id, win in pairs(ext) do
+        local a = ATTACKS[id]
+        if a then a.hitend = win[1]; a.hit2end = win[2] end
+    end
+end
 
 -- feints (ONLY the actual Feint animations from AnimationIds)
 FEINTS["rbxassetid://83737448440439"]  = true  -- katana Feint
@@ -869,32 +900,36 @@ end
 -- uses max_dot (peak facing during wind-up) to handle spinners
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
-local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit, closing_speed, max_dot, is_dash, ranged)
-    -- ranged (pistol): different logic — projectile can hit from far, need facing check
+local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit, closing_speed, max_dot, is_dash, ranged, cur_dot)
+    -- ranged (pistol): projectile can hit from far, need a real aim at us
     if ranged then
-        if dist > 22 then return false end  -- beyond pistol range (20) + tolerance
-        if max_dot < 0.3 then return false end  -- not aiming at us
+        if dist > 22 then return false end
+        if (cur_dot or max_dot or 0) < 0.35 then return false end
         return true
     end
 
     local reach = WEAPON_RANGE[weapon] or 10
 
-    -- predict where enemy will be when hit lands
+    -- predicted distance at hit time
     local close = (closing_speed > 0) and math.min(closing_speed * time_to_hit, 8) or 0
-    local lunge = is_dash and 3 or 1  -- dash attacks have ~3 studs forward movement
+    local lunge = is_dash and 3 or 0.5
     local predicted = dist - close - lunge
 
     -- beyond reach: attack physically cannot connect
-    if predicted > reach + 1 then return false end  -- +1 for hitbox overlap tolerance
+    if predicted > reach then return false end
 
-    -- marginal range (outer 25%): require attacker facing us
-    if predicted > reach * 0.75 then
-        local dot_req = C.threat_strict and 0.35 or 0.15
-        return max_dot > dot_req
+    -- facing gate: a swing passes us / someone else swings nearby -> no guard.
+    -- dot_now = attacker facing us right now, peak = max facing during windup (spins)
+    local dot_now = cur_dot or 0
+    local peak = max_dot or 0
+    local strict = C.threat_strict
+    local body_reach = reach * (strict and 0.55 or 0.62)
+    if predicted <= body_reach then
+        -- point-blank: accept current facing or a hard face-through from a spin
+        return dot_now >= (strict and 0.25 or 0.05) or peak >= (strict and 0.70 or 0.55)
     end
-
-    -- within comfortable reach: parry
-    return true
+    -- outer reach: swing must be aimed at us now or have peaked straight at us
+    return dot_now >= (strict and 0.45 or 0.35) or peak >= (strict and 0.82 or 0.68)
 end
 
 -- approach velocity: track if enemy is closing on us
@@ -912,21 +947,23 @@ local function update_approach(ek, dist, now)
     return closing_speed
 end
 
--- face attacker: smooth (default) or instant (toggle)
-local FACE_LERP = 0.15  -- smooth: 15% per frame, converges in ~300ms
-local function smooth_face(my_hrp, enemy_hrp)
+-- face attacker: smooth by default, instant snap for imminent hits
+local FACE_LERP = 0.15
+local function face_apply(my_hrp, enemy_hrp, snap)
     if not C.face_enemy then return end
     local mp = my_hrp.Position
     local ep = enemy_hrp.Position
     local dir = Vector3.new(ep.X - mp.X, 0, ep.Z - mp.Z)
     if dir.Magnitude < 0.1 then return end
     local target_cf = CFrame.new(mp, mp + dir)
-    if C.instant_face then
-        my_hrp.CFrame = target_cf  -- instant snap: obvious but guaranteed
+    if snap or C.instant_face then
+        my_hrp.CFrame = target_cf
     else
-        my_hrp.CFrame = my_hrp.CFrame:Lerp(target_cf, FACE_LERP)  -- smooth: natural
+        my_hrp.CFrame = my_hrp.CFrame:Lerp(target_cf, FACE_LERP)
     end
 end
+local function smooth_face(my_hrp, enemy_hrp) face_apply(my_hrp, enemy_hrp, false) end
+local function snap_face(my_hrp, enemy_hrp) face_apply(my_hrp, enemy_hrp, true) end
 
 local _sheathe_cache = { v = false, t = 0 }
 local function is_weapon_sheathed()
@@ -1107,126 +1144,400 @@ local function mob_tap(btn, tid)
     return true
 end
 
------------- block / dodge / unsheathe (mobile + PC) ------------
--- mobile: InputDispatcher.Touch() → native game input path, no VIM, no layout switch
--- pc: VIM mouse/key (standard)
+------------ block / dodge / unsheathe (v7301 guard engine v6) ------------
+-- Game mechanics (PlaceVersion 7301, decompiled live):
+--   * StartBlocking sends BlockRequest(true, char, counter) and opens a 0.18s deflect window.
+--   * Holding block keeps the guard up; contact after the window = regular block
+--     (no HP loss, exhaustion cost 17 / 22 / shaft 15 ...).
+--   * StopBlocking sends BlockRequest(false) and defers the real release until
+--     max(parry window end, BlockImpact release edge). Pressing block again while the release
+--     is pending = RetainGuard: fresh BlockRequest(true), guard never drops.
+--   * DeflectSuccess clears block locally (DEFLECT_ENDLAG ~0.111s on block). Releasing the key
+--     right after a deflect costs nothing; pressing fresh later works once CanBlock() is true.
+--   * Releasing a held guard outside that pending window starts UNBLOCK + WHIFF endlag
+--     (~0.4-0.5s with CanBlock() false). NEVER drop a held guard while hostiles are close.
+--   * PC input: VIM right mouse (button 1) only (never InputDispatcher.Touch on PC: it can
+--     leave HeldActions counts stuck). Mobile: InputDispatcher.Touch (native path).
 
-local _block_held = false  -- tracks actual press state
-local _repress_at = 0      -- heartbeat-driven: when to re-press after refresh gap
-local _repress_hold = 0    -- hold duration for the pending repress
+local block_release_at = 0  -- tick() of last hard guard release (used by smart counter)
+local _repress_at = 0       -- legacy compat (v6 never schedules delayed repress)
+local _repress_hold = 0
 
-local function _raw_release()
-    if _isMobile and _inputDispatcher then
-        pcall(function() _inputDispatcher.Touch("Block", false) end)
-        if _mob.block then pcall(function() mob_touch_up(_mob.block, T_BLOCK) end) end
-        _block_held = false
-        return
-    end
-    if VIM then VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0)
-    elseif mouse2release then mouse2release() end
-    _block_held = false
+local RStorage = game:GetService("ReplicatedStorage")
+local WC = nil
+local IDISP = nil
+do
+    pcall(function()
+        local ps = LP:FindFirstChild("PlayerScripts")
+        if not ps then return end
+        local ctrl = ps:FindFirstChild("Controllers")
+        local wc_inst = ctrl and ctrl:FindFirstChild("WeaponController")
+        if wc_inst then WC = require(wc_inst) end
+        local utils = ps:FindFirstChild("Utils")
+        local id_inst = utils and utils:FindFirstChild("InputDispatcher")
+        if id_inst then IDISP = require(id_inst) end
+    end)
 end
 
-local function press_block()
+local function gtrace(_msg) end
+local function _gdbg(msg)
+    if C.debug then dbg("[guard] " .. tostring(msg)) end
+end
+
+local G = {
+    down = false, down_at = 0, up_at = 0,
+    blocking = false, was_blocking = false, raised_at = 0,
+    deflect_at = 0, deflect_block_ready = 0,
+    bi_at = 0, bi_release = 0, bi_block_until = 0,
+    reblock_release_at = 0, reblock_press_at = 0,
+    refresh_done_for = nil,
+    last_guard_caught_at = 0,
+    last_combat_at = 0,
+    hold_until = 0,
+    demands = {},
+    look = {},
+    press_count = 0, last_press_reason = "", last_release_reason = "",
+    rejected_until = 0,
+    focus_press_at = 0,
+    cover_abort_at = 0,
+    tap_key = nil,
+}
+
+-- attacker aim tracking: a swing that turns away before contact must never
+-- raise the guard (bait exploit: whiff-parry -> held guard -> exhaustion drain)
+local function _look_angle_deg(ax, az, bx, bz)
+    local dot = ax * bx + az * bz
+    if dot > 1 then dot = 1 elseif dot < -1 then dot = -1 end
+    return math.deg(math.acos(dot))
+end
+
+local function _guard_note_look(char, now)
+    if not char or not char.Parent then return 0, 0 end
+    local er = char:FindFirstChild("HumanoidRootPart")
+    if not er then return 0, 0 end
+    local lv = er.CFrame.LookVector
+    local st = G.look[char]
+    if not st then
+        st = { lx = lv.X, lz = lv.Z, t = now, px = lv.X, pz = lv.Z, pt = now, spin = 0 }
+        G.look[char] = st
+    else
+        local dt = now - st.pt
+        if dt >= 0.045 then
+            local ang = _look_angle_deg(st.px, st.pz, lv.X, lv.Z)
+            -- >180 deg in one sample window can be an unwrap artifact; treat as fast spin
+            st.spin = ang / math.max(dt, 0.001)
+            st.px, st.pz, st.pt = lv.X, lv.Z, now
+        end
+        st.lx, st.lz, st.t = lv.X, lv.Z, now
+    end
+    local me = LP.Character
+    local mr = me and me:FindFirstChild("HumanoidRootPart")
+    local dot = 0
+    if mr then
+        local dx = mr.Position.X - er.Position.X
+        local dz = mr.Position.Z - er.Position.Z
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d > 0.01 then dot = (lv.X * dx + lv.Z * dz) / d end
+    end
+    return dot, st.spin or 0
+end
+
+-- true only if the swing is still aimed at us (or is a real spin / wide sweep)
+local function guard_aim_ok(d, now)
+    if not d or not d.char then return true, 0, 0 end
+    local dot, spin = _guard_note_look(d.char, now)
+    d.last_dot = dot
+    d.last_spin = spin
+    -- HRP LookVector is NOT the weapon path. Katana swings are narrow, but
+    -- Naginata sweeps a huge arc and its shaft hits while the body is turned
+    -- sideways/away. Do not abort those: dot 0.08-0.12 is a normal Naginata hit.
+    local min_dot = (d.weapon == "Naginata") and -0.35 or -0.18
+    if dot >= min_dot then return true, dot, spin end
+    if spin >= 200 and (d.peak_dot or 0) >= 0.40 then return true, dot, spin end
+    if d.weapon == "Naginata" then
+        local er = d.char:FindFirstChild("HumanoidRootPart")
+        local me = LP.Character
+        local mr = me and me:FindFirstChild("HumanoidRootPart")
+        if er and mr then
+            local dx = mr.Position.X - er.Position.X
+            local dz = mr.Position.Z - er.Position.Z
+            -- close-range shaft hitbox can connect regardless of body facing
+            if math.sqrt(dx * dx + dz * dz) <= 9.5 then return true, dot, spin end
+        end
+    end
+    if d.block_only then
+        return dot >= -0.35 or spin >= 260, dot, spin
+    end
+    return false, dot, spin
+end
+
+local function guard_poll()
+    local blocking = false
+    if WC then pcall(function() blocking = WC.IsBlocking() == true end) end
+    G.blocking = blocking
+    return blocking
+end
+
+local function guard_can_block()
+    if not WC then return true end
+    local ok, v = pcall(function() return WC.CanBlock(true) end)
+    return (not ok) or v == true
+end
+
+local function guard_drawn()
+    if not WC then return true end
+    local ok, v = pcall(function() return WC.IsWeaponDrawn() end)
+    return (not ok) or v == true
+end
+
+local function guard_unblock_native()
+    if IDISP then pcall(function() IDISP.SetNativeActive(false, "window") end) end
+end
+
+local function _raw_release(reason)
+    if not G.down then return end
+    if _isMobile and _inputDispatcher then
+        pcall(function() _inputDispatcher.Touch("Block", false) end)
+    elseif VIM then
+        pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
+    elseif mouse2release then
+        pcall(mouse2release)
+    end
+    G.down = false
+    G.up_at = tick()
+    G.last_release_reason = reason or ""
+    gtrace(("RELEASE %s"):format(G.last_release_reason))
+end
+
+local function press_block(reason)
+    if G.down then return end
+    guard_unblock_native()
     if _isMobile and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Block", true) end)
-        _block_held = true
-        return
-    end
-    if VIM then
+    elseif VIM then
+        -- clear a stale right button state, then press
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
     elseif mouse2press then
-        mouse2press()
+        pcall(mouse2press)
     end
-    _block_held = true
+    G.down = true
+    G.down_at = tick()
+    G.last_press_reason = reason or ""
+    G.press_count = G.press_count + 1
+    block_release_at = 0
+    gtrace(("PRESS #%d %s"):format(G.press_count, G.last_press_reason))
 end
 
 local function force_release_block()
-    block_release_at = 0
-    _repress_at = 0
-    _raw_release()
+    G.reblock_release_at = 0
+    G.reblock_press_at = 0
+    G.hold_until = 0
+    for k in pairs(G.demands) do G.demands[k] = nil end
+    local was = G.down and G.blocking
+    _raw_release("force")
+    if was then block_release_at = tick() end
 end
 
--- heartbeat_block_tick: called every frame from combat_tick
--- handles all timed release and repress — zero task.delay, zero race conditions
-local function heartbeat_block_tick(now)
-    -- pending repress after refresh gap
-    if _repress_at > 0 and now >= _repress_at then
-        block_press_at = now
-        block_release_at = now + _repress_hold
-        _repress_at = 0
-        press_block()
-        return
-    end
-    -- timed release: hold expired
-    if _block_held and block_release_at > 0 and now >= block_release_at then
-        _raw_release()
-        block_release_at = 0
-    end
-    -- safety: force-release if stuck over MAX_BLOCK_HOLD
-    if _block_held and block_press_at > 0 and (now - block_press_at) > MAX_BLOCK_HOLD then
-        dbg(fmt("BLOCK STUCK %.1fs — force release", now - block_press_at))
-        force_release_block()
-    end
-end
+-- legacy no-op kept for old call sites
+local function heartbeat_block_tick(_now) end
 
--- smart block: press, extend, or refresh for a new deflect window
--- hold: custom block duration (nil = BLOCK_HOLD default)
--- needs_refresh: force release + re-press for fresh deflect (multi-opponent or phase transition)
-local REFRESH_GAP = 0.06  -- 60ms release gap before re-press (~4 server ticks)
-local RECENT_GRACE = 0.08 -- 80ms: if released this recently, game may still see as blocking
-
-local function do_parry(hold, needs_refresh)
-    hold = hold or BLOCK_HOLD
+-- register a hit-window demand: press_at = when a fresh raise should happen,
+-- win_start/win_end = contact window of the phase (local tick()).
+local function guard_demand(key, press_at, win_start, win_end, label, opts)
     local now = tick()
-    local already_blocking = _block_held and now < block_release_at
-
-    -- refresh: still blocking → force release, schedule repress via heartbeat
-    if needs_refresh and already_blocking then
-        _raw_release()
-        block_release_at = 0
-        _repress_at = now + REFRESH_GAP
-        _repress_hold = hold
-        return
+    opts = opts or {}
+    if opts.existing then opts = opts.existing end
+    local function merge(d)
+        d.char = opts.char or d.char
+        d.peak_dot = opts.peak_dot or d.peak_dot
+        d.attack_key = opts.attack_key or d.attack_key
+        d.weapon = opts.weapon or d.weapon
+        if opts.block_only then d.block_only = true end
+        if opts.force_fresh then d.force_fresh = true end
     end
+    local d = G.demands[key]
+    if d then
+        d.win_end = math.max(d.win_end, win_end)
+        if win_start < d.win_start then d.win_start = win_start end
+        if press_at < d.press_at then d.press_at = press_at end
+        merge(d)
+        G.hold_until = math.max(G.hold_until, d.win_end + GUARD_TAIL)
+        return d
+    end
+    d = { key = key, press_at = press_at, win_start = win_start, win_end = win_end,
+          label = label or key, covered = false, pressed_at = 0 }
+    merge(d)
+    G.demands[key] = d
+    G.hold_until = math.max(G.hold_until, win_end + GUARD_TAIL)
+    gtrace(fmt("DEMAND %s press=%+.0fms win=[%+.0f..%+.0f]ms%s%s%s",
+        tostring(label), (press_at - now) * 1000, (win_start - now) * 1000, (win_end - now) * 1000,
+        d.block_only and " [block-only]" or "", d.force_fresh and " [fresh]" or "",
+        d.char and (" aim=" .. string.format("%.2f", d.peak_dot or 0)) or ""))
+    return d
+end
 
-    -- refresh: recently released → game might still see as blocking, wait via heartbeat
-    if needs_refresh and not already_blocking then
-        local since_release = now - block_release_at
-        if since_release >= 0 and since_release < RECENT_GRACE then
-            _repress_at = now + (RECENT_GRACE - since_release)
-            _repress_hold = hold
-            return
+-- abort every phase of the same attack (Naginata p1/p2 share attack_key)
+local function guard_abort_attack(attack_key, now, why)
+    if not attack_key then return end
+    for k, d in pairs(G.demands) do
+        if d.attack_key == attack_key then
+            gtrace(fmt("ABORT %s (%s)", tostring(d.label), tostring(why)))
+            G.demands[k] = nil
         end
     end
-
-    -- normal press or extend existing hold
-    block_press_at = now
-    block_release_at = now + hold
-    if not already_blocking then
-        press_block()
-    end
-    -- no task.delay — heartbeat_block_tick handles release
 end
 
-local function press_dodge()
-    if _isMobile and _inputDispatcher then
-        pcall(function()
-            _inputDispatcher.Touch("Dodge", true)
-            task.delay(0.08, function()
-                pcall(function() _inputDispatcher.Touch("Dodge", false) end)
-            end)
-        end)
-        return
+local _guard_now_seq = 0
+local function guard_request_now(win_end, label)
+    _guard_now_seq = _guard_now_seq + 1
+    local now = tick()
+    return guard_demand(tostring(label) .. "|" .. tostring(_guard_now_seq), now, now,
+        math.max(win_end, now + 0.12), label)
+end
+
+-- true when a future hit window is still pending (used by smart-counter to avoid
+-- attacking into a Naginata phase 2 / second attacker)
+local function guard_future_pending(now)
+    now = now or tick()
+    for _, d in pairs(G.demands) do
+        if d.win_end >= now + 0.05 and d.win_start > now + 0.03 then
+            return true, d
+        end
     end
-    if VIM then
-        VIM:SendKeyEvent(true, Enum.KeyCode.C, false, game)
-        task.delay(0.08, function()
-            VIM:SendKeyEvent(false, Enum.KeyCode.C, false, game)
-        end)
-    elseif keypress then
-        keypress(0x43); task.delay(0.08, function() keyrelease(0x43) end)
+    return false
+end
+
+-- server feedback: keep the guard engine in sync with the authoritative state
+do
+    local cr = RStorage:FindFirstChild("CombatRemotes")
+    if cr then
+        local function is_ours(defender)
+            local my = LP.Character
+            return defender == nil or defender == my
+        end
+        local ds = cr:FindFirstChild("DeflectSuccess")
+        if ds then
+            S.conns.guard_deflect = ds.OnClientEvent:Connect(function(attacker_name, defender, endlag, counter, hitinfo)
+                if not is_ours(defender) then return end
+                local now = tick()
+                local sn = workspace:GetServerTimeNow()
+                G.deflect_at = now
+                G.deflect_block_ready = now + DEFLECT_ENDLAG_FALLBACK
+                if type(endlag) == "table" and type(endlag.block) == "number" then
+                    G.deflect_block_ready = now + math.max(0, endlag.block - sn)
+                end
+                block_release_at = 0
+                G.last_combat_at = now
+                -- the guard was consumed: mark the window that just hit as done and
+                -- re-arm only the windows that are still ahead (Naginata phase 2 etc.)
+                for _, d in pairs(G.demands) do
+                    if d.win_end >= now - 0.02 then
+                        if d.win_start <= now + 0.03 then
+                            d.covered = true
+                            d.contact = true
+                            d.consumed_at = now
+                        else
+                            d.covered = false
+                        end
+                    end
+                end
+                -- release the synthetic key right away; costs nothing after a deflect
+                if G.down then _raw_release("deflect") end
+                G.reblock_release_at = 0
+                G.reblock_press_at = 0
+                gtrace(fmt("DEFLECT attacker=%s block_ready=+%.0fms", tostring(attacker_name), (G.deflect_block_ready - now) * 1000))
+                _gdbg(fmt("deflect %s (can block +%.0fms)", tostring(attacker_name), (G.deflect_block_ready - now) * 1000))
+            end)
+        end
+        local bi = cr:FindFirstChild("BlockImpact")
+        if bi then
+            S.conns.guard_blockimpact = bi.OnClientEvent:Connect(function(attacker_name, defender, endlag, counter, hitinfo)
+                if not is_ours(defender) then return end
+                local now = tick()
+                local sn = workspace:GetServerTimeNow()
+                G.bi_at = now
+                G.bi_release = 0
+                G.bi_block_until = 0
+                if type(endlag) == "table" then
+                    if type(endlag.release) == "number" then
+                        G.bi_release = now + math.max(0, endlag.release - sn)
+                    end
+                    if type(endlag.block) == "number" then
+                        G.bi_block_until = now + math.max(0, endlag.block - sn)
+                    end
+                end
+                G.last_combat_at = now
+                if now + 0.60 > G.hold_until then G.hold_until = now + 0.60 end
+                gtrace(fmt("BLOCKIMPACT attacker=%s release=+%.0fms block=+%.0fms",
+                    tostring(attacker_name), (G.bi_release - now) * 1000, (G.bi_block_until - now) * 1000))
+                if C.auto_reblock and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
+                    -- quick release -> press inside the server's retain window (RetainGuard)
+                    G.reblock_release_at = now + REBLOCK_DELAY
+                end
+            end)
+        end
+        local rej = cr:FindFirstChild("DefenseRejected")
+        if rej then
+            S.conns.guard_reject = rej.OnClientEvent:Connect(function(action, counter, ch, reason, retry_at)
+                if ch ~= LP.Character or action ~= "block" then return end
+                local now = tick()
+                if type(retry_at) == "number" then
+                    G.rejected_until = now + math.max(0, retry_at - workspace:GetServerTimeNow())
+                else
+                    G.rejected_until = now + 0.15
+                end
+                -- a rejected press never opened a guard: un-mark that demand so it retries
+                for _, d in pairs(G.demands) do
+                    if d.covered and d.pressed_at and d.pressed_at > now - 0.25 and not d.contact then
+                        d.covered = false
+                        d.pressed_at = 0
+                        if d.press_at < now + 0.04 then d.press_at = now + 0.04 end
+                    end
+                end
+                gtrace(fmt("REJECT reason=%s retry=+%.0fms", tostring(reason), (G.rejected_until - now) * 1000))
+            end)
+        end
+        local sb = cr:FindFirstChild("SecboxHitReceived")
+        if sb then
+            S.conns.guard_secbox = sb.OnClientEvent:Connect(function(attacker_name, amount, a3, a4, a5, effect)
+                local now = tick()
+                G.last_combat_at = now
+                if now + 0.35 > G.hold_until then G.hold_until = now + 0.35 end
+                gtrace(fmt("SECBOX attacker=%s amount=%s effect=%s",
+                    tostring(attacker_name), tostring(amount), tostring(effect)))
+                -- shaft hit resolved (perfect parry or blocked exhaustion hit): mark the
+                -- shaft phase as contacted so it is never re-pressed. Phase 2 (blade) stays
+                -- force_fresh and still gets its own fresh deflect window.
+                for _, d in pairs(G.demands) do
+                    if d.win_start <= now + 0.03 and d.win_end >= now - 0.35 then
+                        d.covered = true
+                        d.contact = true
+                        d.consumed_at = now
+                    end
+                end
+            end)
+        end
+        local gc = cr:FindFirstChild("GuardCaught")
+        if gc then
+            S.conns.guard_caught = gc.OnClientEvent:Connect(function(ch, counter)
+                if ch == LP.Character then
+                    local now = tick()
+                    G.last_guard_caught_at = now
+                    G.last_combat_at = now
+                    if now + 0.50 > G.hold_until then G.hold_until = now + 0.50 end
+                    gtrace(fmt("GUARDCAUGHT seq=%s", tostring(counter)))
+                end
+            end)
+        end
+        local brr = cr:FindFirstChild("BlockReleaseResolved")
+        if brr then
+            S.conns.guard_release_resolved = brr.OnClientEvent:Connect(function(ch, counter, entries, flag)
+                if ch == LP.Character then
+                    gtrace(fmt("RELEASE_RESOLVED seq=%s flag=%s", tostring(counter), tostring(flag)))
+                end
+            end)
+        end
     end
 end
 
@@ -1254,40 +1565,258 @@ local function press_unsheathe()
     end
 end
 
-local function delayed_parry(atk_name, tp, hold, needs_refresh)
-    -- wait for weapon draw to register, then parry
-    local start = tick()
-    local function try_parry()
-        local now = tick()
-        local char = LP.Character
-        -- check if weapon is drawn (attribute changed)
-        local ok_a, drawn = false, nil
-        if char then ok_a, drawn = pcall(char.GetAttribute, char, "WeaponDrawn") end
-        if ok_a and drawn == true then
-            -- weapon is drawn, parry now
-            if (now - S.last_p) >= PARRY_CD then
-                S.last_p = now
-                S.parries += 1
-                do_parry(hold, needs_refresh)
-                dbg(fmt("PARRY(u) #%d %s @%.0fms draw=%.0fms h=%.0f", S.parries, atk_name, tp * 1000, (now - start) * 1000, (hold or BLOCK_HOLD) * 1000))
-            end
-            return
-        end
-        -- timeout: 250ms max wait — parry anyway (might fail but better than nothing)
-        if now - start > 0.25 then
-            if (now - S.last_p) >= PARRY_CD then
-                S.last_p = now
-                S.parries += 1
-                do_parry(hold, needs_refresh)
-                dbg(fmt("PARRY(u-timeout) #%d %s @%.0fms h=%.0f", S.parries, atk_name, tp * 1000, (hold or BLOCK_HOLD) * 1000))
-            end
-            return
-        end
-        -- not drawn yet, check again next frame
-        task.delay(0.03, try_parry)
+-- called every frame from combat_tick (also twice: before/after demand registration)
+local function guard_tick(now)
+    if not C.parry_on then
+        if G.down then _raw_release("parry_off") end
+        G.hold_until = 0
+        for k in pairs(G.demands) do G.demands[k] = nil end
+        G.reblock_release_at = 0
+        G.reblock_press_at = 0
+        G.tap_key = nil
+        G.cover_abort_at = 0
+        return
     end
-    task.delay(0.05, try_parry)  -- initial 50ms then poll every 30ms
+
+    local blocking = guard_poll()
+    if blocking and not G.was_blocking then
+        G.raised_at = now
+        G.refresh_done_for = nil
+        gtrace("RAISED")
+    elseif not blocking and G.was_blocking then
+        gtrace(fmt("DROPPED after %.0fms", G.raised_at > 0 and (now - G.raised_at) * 1000 or 0))
+        G.raised_at = 0
+        -- unexpected drop (reject / cleanup / external): pending windows need a fresh raise
+        for _, d in pairs(G.demands) do
+            if d.win_end >= now - 0.02 and not d.contact then d.covered = false end
+        end
+    end
+    G.was_blocking = blocking
+
+    -- keep attacker look/spin tracking warm for every live demand
+    for _, d in pairs(G.demands) do
+        if d.char and d.char.Parent then _guard_note_look(d.char, now) end
+    end
+
+    local next_due = nil
+    local tap_due = nil
+    local max_win_end = 0
+    local has_active = false
+    local has_pending = false
+
+    for k, d in pairs(G.demands) do
+        if now > d.win_end + GUARD_TAIL + 0.15 then
+            G.demands[k] = nil
+        elseif d.win_end >= now - 0.02 then
+            has_active = true
+            if d.win_end > max_win_end then max_win_end = d.win_end end
+            if not d.covered then
+                has_pending = true
+                -- a held guard only deflects inside its 0.18s window. For block_only
+                -- (Naginata shaft) ANY held guard blocks, and phase 2 is force_fresh.
+                local fresh_cover = false
+                if blocking and G.raised_at > 0 and not d.force_fresh then
+                    if d.block_only then
+                        fresh_cover = true
+                    else
+                        fresh_cover = (G.raised_at >= d.win_start - 0.165) and (G.raised_at <= d.win_start + 0.02)
+                    end
+                end
+                if fresh_cover then
+                    local ok = guard_aim_ok(d, now)
+                    if ok or d.block_only then
+                        d.covered = true
+                        d.pressed_at = G.raised_at
+                        gtrace(fmt("COVERED %s (%s)", tostring(d.label),
+                            d.block_only and "held block-only" or "fresh guard"))
+                    else
+                        guard_abort_attack(d.attack_key, now, "aim lost while held")
+                        G.cover_abort_at = now
+                    end
+                else
+                    if blocking then
+                        if now >= d.press_at and (not tap_due or d.press_at < tap_due.press_at) then
+                            tap_due = d
+                        end
+                    else
+                        if not next_due or d.press_at < next_due.press_at then next_due = d end
+                    end
+                end
+            end
+        end
+    end
+    if has_active and (max_win_end + GUARD_TAIL) > G.hold_until then
+        G.hold_until = max_win_end + GUARD_TAIL
+    end
+
+    -- aborted attack (turned away): if nothing else is live, drop the guard immediately
+    if (G.cover_abort_at or 0) > 0 and blocking then
+        local any_live = false
+        for _, d in pairs(G.demands) do
+            if d.win_end >= now - 0.02 then any_live = true; break end
+        end
+        if not any_live then
+            G.cover_abort_at = 0
+            _raw_release("aim_lost")
+            block_release_at = now
+            G.hold_until = 0
+            G.reblock_release_at = 0
+            G.reblock_press_at = 0
+            G.tap_key = nil
+        end
+    end
+
+    -- early refresh tap for long single-phase windows (NOT for shaft / forced phases):
+    -- release->press inside the 0.18s window = RetainGuard, extending deflect coverage.
+    if blocking and G.down and G.raised_at > 0
+        and G.reblock_release_at == 0 and G.reblock_press_at == 0
+        and G.refresh_done_for ~= G.raised_at
+        and now >= G.raised_at + 0.04 and now <= G.raised_at + 0.085 then
+        local ra = G.raised_at
+        local need_refresh = false
+        for _, d in pairs(G.demands) do
+            -- NOTE: d.covered is already true here (fresh guard coverage), so it
+            -- must NOT be excluded: the tap is exactly what extends a 0.18s
+            -- window long enough to cover late contacts (Naginata shaft/blade).
+            if not d.block_only and not d.force_fresh and not d.contact
+                and d.win_start <= ra + 0.30 and d.win_end >= ra + 0.19 then
+                need_refresh = true
+                break
+            end
+        end
+        if need_refresh then
+            G.refresh_done_for = ra
+            G.reblock_release_at = now
+            G.tap_key = nil
+            gtrace("REFRESH TAP scheduled")
+        end
+    end
+
+    -- scheduled tap for a blocking demand that needs a fresh deflect window
+    -- (Naginata phase 2 after shaft contact / stale held guard)
+    if tap_due and blocking and now >= tap_due.press_at and now >= G.rejected_until
+        and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
+        if G.down and blocking then
+            local ok, dot, spin = guard_aim_ok(tap_due, now)
+            if ok or tap_due.block_only then
+                G.reblock_release_at = now
+                G.tap_key = tap_due.key
+                gtrace(fmt("TAP schedule %s aim=%.2f spin=%.0f", tostring(tap_due.label), dot or 0, spin or 0))
+            else
+                guard_abort_attack(tap_due.attack_key, now, "aim lost before tap")
+                G.cover_abort_at = now
+            end
+        end
+    end
+
+    -- release step of a tap / reblock (BlockImpact release edge): release then press.
+    if G.reblock_release_at > 0 and now >= G.reblock_release_at then
+        G.reblock_release_at = 0
+        if G.down and blocking then
+            _raw_release(G.tap_key and "tap" or "reblock")
+            G.reblock_press_at = now + REBLOCK_GAP
+        elseif not blocking and (next_due or tap_due or G.bi_release > now) then
+            G.reblock_press_at = now + REBLOCK_GAP
+        end
+    end
+
+    -- press step: RetainGuard if game still reports blocking (pending release + press)
+    if G.reblock_press_at > 0 and now >= G.reblock_press_at then
+        G.reblock_press_at = 0
+        if guard_drawn() then
+            press_block(G.tap_key and "tap_refresh" or "reblock")
+            local tk = G.tap_key
+            for _, d in pairs(G.demands) do
+                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.045 then
+                    if (not d.force_fresh) or tk == d.key then
+                        d.covered = true
+                        d.pressed_at = now
+                    end
+                end
+            end
+            G.tap_key = nil
+            G.refresh_done_for = G.raised_at
+        else
+            press_unsheathe()
+            G.reblock_press_at = now + 0.05
+        end
+    end
+
+    -- fresh raise for the next due window (guard is down)
+    if next_due and now >= next_due.press_at and not blocking
+        and G.reblock_release_at == 0 and G.reblock_press_at == 0
+        and now >= G.rejected_until then
+        local ok, dot, spin = guard_aim_ok(next_due, now)
+        if not ok and not next_due.block_only then
+            guard_abort_attack(next_due.attack_key, now, fmt("aim lost before press dot=%.2f spin=%.0f", dot or 0, spin or 0))
+            G.cover_abort_at = 0
+        elseif guard_drawn() then
+            press_block("demand:" .. tostring(next_due.label))
+            for _, d in pairs(G.demands) do
+                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03 and not d.force_fresh then
+                    d.covered = true
+                    d.pressed_at = now
+                end
+            end
+        else
+            press_unsheathe()
+        end
+    end
+
+    -- key is down but the game never started a guard and nothing is pending: clean up
+    if G.down and not blocking and not has_active and next_due == nil then
+        if now - G.down_at > 0.12 and G.deflect_block_ready <= now then
+            _raw_release("idle")
+        end
+    end
+
+    -- release a held guard once its contact window is over. A nearby hostile must NOT
+    -- keep the guard up forever: passive drain is 4/s and bait swings would guard-break us.
+    if G.down and blocking and next_due == nil and tap_due == nil and now >= G.hold_until
+        and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
+        local caught_recent = (now - (G.last_guard_caught_at or 0)) < 0.22
+        local recent_contact = (now - (G.last_combat_at or 0)) < 0.20
+        local pending_refresh = false
+        for _, d in pairs(G.demands) do
+            if d.win_end >= now - 0.02 and not d.covered and d.press_at <= now + 0.22 then
+                pending_refresh = true
+                break
+            end
+        end
+        if not pending_refresh and not caught_recent and not recent_contact then
+            _raw_release("window_closed")
+            block_release_at = now
+            G.hold_until = 0
+        end
+    end
+
+    -- stale held key recovery (press never reached the game)
+    if G.down and not blocking and (now - G.down_at) > 1.0 and not has_active then
+        _raw_release("stale")
+    end
 end
+
+local function press_dodge()
+    if _isMobile and _inputDispatcher then
+        pcall(function()
+            _inputDispatcher.Touch("Dodge", true)
+            task.delay(0.08, function()
+                pcall(function() _inputDispatcher.Touch("Dodge", false) end)
+            end)
+        end)
+        return
+    end
+    if VIM then
+        VIM:SendKeyEvent(true, Enum.KeyCode.C, false, game)
+        task.delay(0.08, function()
+            VIM:SendKeyEvent(false, Enum.KeyCode.C, false, game)
+        end)
+    elseif keypress then
+        keypress(0x43); task.delay(0.08, function() keyrelease(0x43) end)
+    end
+end
+
+
 
 ------------ party check (from dump: PartyUpdated + RequestPartySync remotes) ------------
 local party_cache = {}   -- [char] = { v = bool, t = tick() }
@@ -2019,6 +2548,8 @@ local _counter_stats = { fired = 0, skipped_exh = 0, skipped_combo = 0, skipped_
 -- (auto AND manual) is swallowed without an edge until respawn.
 -- Mobile: InputDispatcher.Touch is the native path (same as parry/block).
 local function _press_m1()
+    -- HARD GATE: with auto counter OFF no synthetic attack input may ever leave this script.
+    if not C.auto_counter then return false end
     -- self-healing tap: release any stale hold FIRST (recovers from a lost release
     -- under lag), then press and schedule two releases so a dropped input event
     -- can never leave the game's HeldActions counter stuck at >=1 until respawn.
@@ -2286,6 +2817,10 @@ do
             end
 
             if not ours then _ctrace("  SKIP not our defender"); return end
+            if guard_future_pending and guard_future_pending(tick()) then
+                _ctrace("  SKIP counter: future guard window pending (phase 2 / multi threat)")
+                return
+            end
             _npc_calibrate_attacker(attacker_name)
             if C.parry_visual then flash_parry() end
             if not C.auto_counter then _ctrace("  SKIP C.auto_counter is false"); return end
@@ -2810,7 +3345,7 @@ local function combat_tick()
     local me = LP.Character
     if not me or not alive(me) then
         -- release block if held when dead/no character
-        if _block_held then force_release_block() end
+        if G.down then force_release_block() end
         return
     end
     local mr = hrp(me)
@@ -2839,30 +3374,19 @@ local function combat_tick()
     detect_arena_gui()  -- always runs regardless of parry/dodge state
 
     -- heartbeat block manager: handles release timing + repress + safety
-    heartbeat_block_tick(now)
+    S._hostile_near_guard = false
+    S._hostile_near_guard_at = now
+    S._guard_attack_active = nil
+    S._face_focus = nil
+    guard_tick(now)
 
     if not C.parry_on and not C.dodge_on then return end
 
     -- cache sheathed state once per frame (not per entity)
     local sheathed_this_frame = C.auto_unsheathe and is_weapon_sheathed() or false
 
-    -- pre-emptive unsheathe: draw weapon when ANY enemy is within range
-    -- this ensures weapon is ready BEFORE attack detection (no timing penalty)
-    if sheathed_this_frame and #S.combat_ents > 0 then
-        local any_close = false
-        for _, ent in ipairs(S.combat_ents) do
-            local er = hrp(ent.char)
-            if er and mag(mp, er.Position) <= C.scan_range and should_react(ent.char) then
-                any_close = true
-                break
-            end
-        end
-        if any_close then
-            press_unsheathe()
-            sheathed_this_frame = false  -- assume draw will register by next frame
-            dbg("PRE-EMPTIVE UNSHEATHE: enemy in range")
-        end
-    end
+    -- auto unsheathe is reactive only: drawn on an actual incoming attack
+    -- (combat_parry_block.lua / guard_tick), never just because someone is nearby.
 
     -- detect our own weapon + draw state (for matchup overlay and combo order reset)
     if S.fn % 6 == 0 then
@@ -2918,12 +3442,15 @@ local function combat_tick()
             trigger_time = math.max(trigger_time, 0.17)
             if elapsed < trigger_time then continue end
             if (now - S.last_p) < 0.10 then continue end  -- tighter cooldown for pistol
-            smooth_face(mr, er)
+            if C.face_enemy then
+                local tta = math.max(0, fire_at - elapsed)
+                S._face_focus = { er = er, t = tta, snap = C.instant_face or tta <= FACE_SNAP_WINDOW }
+            end
             wu.parried = true
             S.last_p = now
             S.parries += 1
             if sheathed_this_frame then press_unsheathe() end
-            do_parry(DEFLECT_WINDOW + 0.05, true)  -- 0.23s hold: covers PB→Aimed spread
+            guard_request_now(wu.time + fire_at + 0.12, "pistol_windup")
             dbg(fmt("PISTOL WINDUP d=%.0f e=%.3f trig=%.3f", dist, elapsed, trigger_time))
         end
     end
@@ -2944,6 +3471,10 @@ local function combat_tick()
         -- per-entity distance + approach velocity
         local ent_dist = mag(mp, er.Position)
         local closing_speed = update_approach(ek, ent_dist, now)
+        if ent_dist <= GUARD_HOSTILE_R then
+            S._hostile_near_guard = true
+            S._hostile_near_guard_at = now
+        end
 
         -- approach boost: fast-closing attackers need slightly earlier block
         -- this is the ONLY lead modifier — simpler = more reliable
@@ -3066,13 +3597,13 @@ local function combat_tick()
                                             warn(fmt("[npc-dbg] TRIGGER BLOCKED %s: %s", ent.char.Name, table.concat(why, ", ")))
                                         end
                                     end
-                                    if ntp >= ntrig and ninf.max_dot > 0.15 and (now - S.last_p) >= PARRY_CD then
+                                    if ntp >= ntrig and ninf.max_dot > 0.40 and facing_dot(er, mp) > 0.15 and (now - S.last_p) >= PARRY_CD then
                                         smooth_face(mr, er)
                                         ninf.reacted = true
                                         S.last_p = now
                                         S.parries += 1
-                                        local hold = _is_zombie and (BLOCK_HOLD + 0.04) or BLOCK_HOLD
-                                        do_parry(hold, false)
+                                        local wstart = now + math.max(0, (hit_tp - ntp) / math.max(nspd, 0.05))
+                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc")
                                         dbg(fmt("NPC-PARRY #%d %s%s len=%.2f @%.0f/%.0fms d=%.0f dot=%.2f trig=%.0fms",
                                             S.parries, ent.char.Name, _is_zombie and " [Z]" or "", nlen,
                                             ntp * 1000, nlen * 1000, ent_dist, ninf.max_dot, ntrig * 1000))
@@ -3090,7 +3621,7 @@ local function combat_tick()
                                         ninf.reacted = true
                                         S.last_p = now
                                         S.parries += 1
-                                        do_parry(BLOCK_HOLD + 0.04, false)
+                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|probe", now, now, now + 0.32, ent.char.Name .. "|probe")
                                         dbg(fmt("NPC-PROBE %s%s ntp=%.2f/%.2f d=%.0f",
                                             ent.char.Name, _is_zombie and " [Z]" or "", ntp, nlen, ent_dist))
                                     end
@@ -3166,17 +3697,24 @@ local function combat_tick()
                 target_hit = target_hit + travel * spd  -- scale to anim time
             end
 
-            -- smooth face toward attacker during ENTIRE wind-up (not just at trigger)
-            -- starts rotating as soon as attack is detected, looks like mouse tracking
-            -- by trigger point we're already facing them → directional block works
-            if C.parry_on then smooth_face(mr, er) end
+            local time_to_hit_gate = math.max(0, (target_hit - tp) / spd)
+            local is_dash = (atk.name == "DF" or atk.name == "DB")
 
-            -- speed-corrected trigger with proximity/approach boost
-            -- CRITICAL: plead = real seconds before hit we press block
-            -- MUST stay < DEFLECT_WINDOW (0.18s) or deflect expires before hit
-            local plead = PARRY_LEAD + approach_boost
-            plead = math.min(plead, PARRY_LEAD_MAX)  -- hard cap: 0.12s (60ms margin)
-            local lead_anim = (C.parry_on and plead or DODGE_LEAD) * spd
+            -- v6: predictive threat gate (will this phase reach us?)
+            local cur_dot = facing_dot(er, mp)
+            local gate_ok = should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit_gate, closing_speed, info.max_dot, is_dash, atk.ranged, cur_dot)
+            if gate_ok and time_to_hit_gate <= 0.85 then
+                S._guard_attack_active = now
+                -- reactive auto-unsheathe: only because an attack is actually aimed at us
+                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+            end
+
+            -- registration trigger: small extra lead for fast-closing attackers
+            local trap_boost = 0
+            if closing_speed > 10 then trap_boost = 0.025
+            elseif closing_speed > 5 then trap_boost = 0.012 end
+            local lead_real = math.min(PARRY_LEAD + trap_boost, PARRY_LEAD_MAX)
+            local lead_anim = ((C.parry_on and lead_real) or DODGE_LEAD) * spd
             local trigger = target_hit - lead_anim
             if trigger < 0.02 then trigger = 0.02 end
             if tp < trigger then continue end
@@ -3189,23 +3727,26 @@ local function combat_tick()
                 continue
             end
 
-            -- prediction-based threat gate
-            local time_to_hit = math.max(0, (target_hit - tp) / spd)
-            local is_dash = (atk.name == "DF" or atk.name == "DB")
-            if not should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit, closing_speed, info.max_dot, is_dash, atk.ranged) then
-                if tp > target_hit + 0.08 then info.reacted = true end
+            if not gate_ok then
+                if tp > target_hit + 0.08 then
+                    if phase == 1 and atk.hit2 then info.phase = 2 else info.reacted = true end
+                end
                 continue
             end
 
-            -- DO NOT mark reacted until we actually parry/dodge
-            local need_unsheathe = sheathed_this_frame
+            -- face focus: defer the actual CFrame snap to the most imminent attacker
+            if C.parry_on and C.face_enemy then
+                local snap_now = C.instant_face or (time_to_hit_gate <= FACE_SNAP_WINDOW)
+                if not S._face_focus or time_to_hit_gate < S._face_focus.t then
+                    S._face_focus = { er = er, t = time_to_hit_gate, snap = snap_now }
+                end
+            end
 
             -- guard-dodge: auto-dodge when exhaustion is critical (bypass parry)
-            -- sidestep = 100% iframes, guard break = 2.0s stun — dodge is safer
             if C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
                 and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true
-                if need_unsheathe then press_unsheathe() end
+                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
                 S.last_d = now
                 S.dodges += 1
                 press_dodge()
@@ -3213,67 +3754,61 @@ local function combat_tick()
                 continue
             end
 
-            if C.parry_on and (now - S.last_p) >= PARRY_CD then
-                local hold = BLOCK_HOLD
-                -- multi-opponent + phase refresh: need fresh deflect if current block is stale
-                local refresh = false
-                if now < block_release_at then
-                    -- we're currently blocking — is the deflect window still fresh?
-                    local block_age = now - block_press_at
-                    if block_age > DEFLECT_WINDOW - 0.03 then
-                        refresh = true  -- deflect expired/expiring, need new press
-                    end
-                    -- else: deflect still active, current block covers this hit
-                end
-
-                -- ranged (pistol): parryOnly — game auto-releases block after deflect window
-                -- keep hold minimal so we don't get stuck blocking against next shot
-                if atk.ranged then
-                    hold = DEFLECT_WINDOW + 0.04  -- just the deflect window + tiny safety
-                    refresh = true  -- always need fresh deflect for each shot
-                elseif phase == 1 and atk.hit2 then
-                    -- smart hold: shorter phase 1 block so it releases before phase 2
-                    local gap_real = (atk.hit2 - atk.hit) / spd
-                    -- need: hold + REFRESH_GAP + safety < gap_real
-                    hold = math.min(BLOCK_HOLD, gap_real - plead - REFRESH_GAP - 0.03)
-                    hold = math.max(hold, DEFLECT_WINDOW + 0.02)  -- floor: 0.20s
-                elseif phase == 2 then
-                    -- phase 2 always needs refresh (block from phase 1 is stale)
-                    refresh = true
-                    hold = BLOCK_HOLD + 0.02
-                end
-
-                S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
-                if need_unsheathe then
-                    S.last_p = now
-                    press_unsheathe()
-                    delayed_parry(atk.weapon .. "." .. atk.name .. ".p" .. phase, tp, hold, refresh)
-                else
-                    S.last_p = now
-                    S.parries += 1
-                    do_parry(hold, refresh)
-                    dbg(fmt("PARRY #%d %s.%s p%d @%.0fms d=%.0f dot=%.2f h=%.0f%s",
-                        S.parries, atk.weapon, atk.name, phase, tp * 1000,
-                        ent_dist, info.max_dot or 0, hold * 1000,
-                        refresh and " R" or ""))
-                end
-                -- 2-phase: after parrying phase 1, advance to phase 2
+            if C.parry_on then
+                -- v7301 guard engine: register this phase's contact window
+                local win_anim_end
                 if phase == 1 and atk.hit2 then
+                    win_anim_end = atk.hend or (atk.hit + 0.17)
+                elseif phase == 2 then
+                    win_anim_end = atk.hit2end or ((atk.hit2 or atk.hit) + 0.25)
+                else
+                    win_anim_end = atk.hitend or (target_hit + 0.20)
+                end
+                if atk.ranged then win_anim_end = target_hit + 0.10 * spd end
+                local win_start_real = now + math.max(0, (target_hit - tp) / spd)
+                local win_end_real = now + math.max(0, (win_anim_end - tp) / spd)
+                local phase_key = key .. "|" .. tostring(info.start) .. "|p" .. tostring(phase)
+                local atk_key = key .. "|" .. tostring(info.start)
+                local shaft_phase = (phase == 1 and atk.hit2 ~= nil and atk.weapon == "Naginata")
+                -- Naginata shaft phase CAN be perfect-parried (verified live: DeflectSuccess
+                -- fired on Naginata.DF p1). It needs a real fresh deflect window, centered
+                -- over the shaft contact window, plus the early refresh tap for late contact.
+                guard_demand(phase_key, win_start_real - lead_real, win_start_real, win_end_real,
+                    fmt("%s.%s.p%d", atk.weapon, atk.name, phase),
+                    { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
+                      weapon = atk.weapon, block_only = false, force_fresh = (phase == 2) })
+                S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
+                S.last_p = now
+                S.parries += 1
+                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+                dbg(fmt("GUARD REQ #%d %s.%s p%d @%.0fms d=%.0f dot=%.2f win=[%.0f..%.0f]ms",
+                    S.parries, atk.weapon, atk.name, phase, tp * 1000, ent_dist, info.max_dot or 0,
+                    (win_start_real - now) * 1000, (win_end_real - now) * 1000))
+                if phase == 1 and atk.hit2 then
+                    -- pre-register phase 2 so release logic never drops the guard in the gap
+                    local w2_start = now + math.max(0, (atk.hit2 - tp) / spd)
+                    local w2_end_anim = atk.hit2end or (atk.hit2 + 0.25)
+                    local w2_end = now + math.max(0, (w2_end_anim - tp) / spd)
+                    guard_demand(key .. "|" .. tostring(info.start) .. "|p2",
+                        w2_start - lead_real, w2_start, w2_end,
+                        fmt("%s.%s.p2", atk.weapon, atk.name),
+                        { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
+                          weapon = atk.weapon, force_fresh = true })
                     info.phase = 2
                 else
                     info.reacted = true
                 end
             elseif C.dodge_on and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true  -- dodge covers everything, no phase 2 needed
-                if need_unsheathe then press_unsheathe() end
+                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
                 S.last_d = now
                 S.dodges += 1
                 press_dodge()
                 dbg(fmt("DODGE #%d %s.%s @%.0fms", S.dodges, atk.weapon, atk.name, tp * 1000))
             elseif tp > target_hit + 0.12 then
-                -- hit window passed — give up on this phase
+                -- hit window passed
                 if phase == 1 and atk.hit2 then
-                    info.phase = 2  -- missed phase 1, still try phase 2
+                    info.phase = 2
                 else
                     info.reacted = true
                 end
@@ -3293,6 +3828,13 @@ local function combat_tick()
             end
         end
     end
+
+    -- v6: snap/lerp face to the most imminent attacker, then process new demands
+    if S._face_focus and C.parry_on and C.face_enemy then
+        local f = S._face_focus
+        if f.snap or C.instant_face then snap_face(mr, f.er) else smooth_face(mr, f.er) end
+    end
+    guard_tick(now)
 
     if S.fn % 120 == 0 then
         for k, v in pairs(S.tracking) do
@@ -4765,7 +5307,7 @@ local function build_menu()
     local function parry_show(v) for _, r in ipairs(parry_subs) do r.Visible = v end end
     make_toggle(gb_parry, "enabled", C.parry_on, 0, function(v)
         C.parry_on = v
-        if not v and _block_held then force_release_block() end
+        if not v and G.down then force_release_block() end
         parry_show(v)
     end)
     add_sub(parry_subs, make_toggle(gb_parry, "npc auto parry", C.npc_parry, 1, function(v) C.npc_parry = v end, true), C.parry_on)
@@ -5064,7 +5606,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.32 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.33 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -5271,7 +5813,7 @@ pcall(function()
                 S.last_p = n
                 S.parries += 1
                 smooth_face(my_r, er)
-                do_parry(DEFLECT_WINDOW + 0.04, true)
+                guard_request_now(n + 0.30, "pistol_so")
                 if S.pistol_windups[char] then S.pistol_windups[char].parried = true end
                 dbg(fmt("PISTOL SO-RELEASE d=%.0f", dist))
             else
@@ -5287,7 +5829,7 @@ pcall(function()
                     if ehr then smooth_face(mhr, ehr) end
                     S.last_p = t
                     S.parries += 1
-                    do_parry(DEFLECT_WINDOW + 0.04, true)
+                    guard_request_now(t + 0.30, "pistol_so")
                     if S.pistol_windups[char] then S.pistol_windups[char].parried = true end
                     dbg(fmt("PISTOL SO-RELEASE DELAYED d=%.0f dt=%.3f", dist, delay))
                 end)
@@ -5324,7 +5866,7 @@ pcall(function()
                 S.last_p = n
                 S.parries += 1
                 smooth_face(my_r, er)
-                do_parry(DEFLECT_WINDOW + 0.03, true)
+                guard_request_now(n + 0.28, "pistol_fired")
                 dbg(fmt("PISTOL FIRED BACKUP d=%.0f", dist))
             else
                 task.delay(delay, function()
@@ -5332,7 +5874,7 @@ pcall(function()
                     if (t - S.last_p) < 0.10 then return end
                     S.last_p = t
                     S.parries += 1
-                    do_parry(DEFLECT_WINDOW + 0.03, true)
+                    guard_request_now(t + 0.28, "pistol_fired")
                     dbg(fmt("PISTOL FIRED BACKUP DELAYED d=%.0f", dist))
                 end)
             end
@@ -5417,7 +5959,7 @@ pcall(function()
                 S.last_p = n
                 S.parries += 1
                 smooth_face(my_r, er)
-                do_parry(DEFLECT_WINDOW + 0.04, true)
+                guard_request_now(n + 0.31, "pistol_fire")
                 if wu then wu.parried = true end
                 dbg(fmt("PISTOL FIRE d=%.0f", dist))
             else
@@ -5426,7 +5968,7 @@ pcall(function()
                     if (t - S.last_p) < 0.10 then return end
                     S.last_p = t
                     S.parries += 1
-                    do_parry(DEFLECT_WINDOW + 0.04, true)
+                    guard_request_now(t + 0.31, "pistol_fire")
                     if S.pistol_windups[char] then S.pistol_windups[char].parried = true end
                     dbg(fmt("PISTOL FIRE DELAYED d=%.0f dt=%.3f", dist, delay))
                 end)
@@ -5461,7 +6003,7 @@ S.conns.respawn = LP.CharacterAdded:Connect(function()
     party_cache = {}  -- clear ally cache on respawn (team assignments may change)
     clan_cache = {}; _my_clan = nil; _my_clan_t = 0  -- clear clan cache
     -- old character's combat state is gone: resync block/counter state and release held inputs
-    _block_held = false
+    G.down = false
     block_release_at = 0
     _repress_at = 0
     _repress_hold = 0
@@ -5610,7 +6152,7 @@ S.conns.keys = UIS.InputBegan:Connect(function(input, gpe)
     -- feature keybinds (only if assigned)
     if C.key_parry ~= "" and name == C.key_parry then
         C.parry_on = not C.parry_on
-        if not C.parry_on and _block_held then force_release_block() end
+        if not C.parry_on and G.down then force_release_block() end
         dbg("parry: " .. tostring(C.parry_on))
     end
     if C.key_dodge ~= "" and name == C.key_dodge then
@@ -6304,7 +6846,7 @@ local function build_mobile_menu()
     end
     mob_toggle(cp, "enabled", C.parry_on, 1, function(v)
         C.parry_on = v
-        if not v and _block_held then force_release_block() end
+        if not v and G.down then force_release_block() end
         m_parry_show(v)
     end)
     m_add_sub(m_parry_subs, mob_toggle(cp, "npc auto parry", C.npc_parry, 2, function(v) C.npc_parry = v end, true), C.parry_on)
@@ -6433,7 +6975,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.32 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.33 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6905,4 +7447,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.32 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.33 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
