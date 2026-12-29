@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.30
-    v5.30: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
+    VNY // REMNANT v5.31
+    v5.31: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -725,9 +725,18 @@ local function detect_arena_gui()
                 end
             end
         end
-        S.arena_fighters = fighters
-        S.arena_opp = pit_pick_nearest(fighters)
-        S.in_arena = i_am_fighter and my_alive
+        local fighting_now = i_am_fighter and my_alive
+        S.in_arena = fighting_now
+        if S.in_arena_building or i_am_fighter then
+            S.arena_fighters = fighters
+            S.arena_opp = pit_pick_nearest(fighters)
+        else
+            -- PitRotation is a global server attribute: outside the pit building and
+            -- not in the match, do not leak the pit mode/fighters into street HUD.
+            S.arena_fighters = {}
+            S.arena_opp = nil
+            S.arena_mode = ""
+        end
         return
     end
 
@@ -751,15 +760,32 @@ local function detect_arena_gui()
     end)
 
     local header_text, best_len = "", 0
-    for _, txt in ipairs(all_texts) do
-        local up = string.upper(txt)
-        local key = PIT_MODES[up] and up or nil
-        if not key then
-            for _, k in ipairs(PIT_MODE_KEYS) do
-                if up:find(k, 1, true) then key = k; break end
+    -- Prefer the real Header label when present; off-screen mode cards also have
+    -- Visible=true and must not override it.
+    pcall(function()
+        local hdr = pit_hud:FindFirstChild("Header", true)
+        if hdr and hdr:IsA("TextLabel") and hdr.Visible and hdr.Text ~= "" then
+            local up = string.upper((hdr.Text or ""):match("^%s*(.-)%s*$"))
+            local key = PIT_MODES[up] and up or nil
+            if not key then
+                for _, k in ipairs(PIT_MODE_KEYS) do
+                    if up:find(k, 1, true) then key = k; break end
+                end
             end
+            if key then header_text = key; best_len = 1000 end
         end
-        if key and #key > best_len then best_len = #key; header_text = key end
+    end)
+    if best_len < 1000 then
+        for _, txt in ipairs(all_texts) do
+            local up = string.upper(txt)
+            local key = PIT_MODES[up] and up or nil
+            if not key then
+                for _, k in ipairs(PIT_MODE_KEYS) do
+                    if up:find(k, 1, true) then key = k; break end
+                end
+            end
+            if key and #key > best_len then best_len = #key; header_text = key end
+        end
     end
     S.arena_mode = header_text
 
@@ -1334,7 +1360,8 @@ local function is_party_member(char)
         result = true
     end
     -- 3) pit team mode: check FragmentHighlight outline color on teammate
-    if not result and S.in_arena_building then
+    -- (also when in_arena is true without PitHud, e.g. custom/private server)
+    if not result and (S.in_arena_building or S.in_arena) then
         pcall(function()
             local hl = char:FindFirstChild("FragmentHighlight")
             if hl and hl:IsA("Highlight") and hl.OutlineTransparency < 0.5 then
@@ -5036,7 +5063,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.30 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.31 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6405,7 +6432,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.29 · VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.31 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6804,7 +6831,7 @@ build_hud = function()
                 local plain = {}
                 local mi = classify_pit_mode(S.arena_mode)
                 local phase = pit_status_suffix()
-                local in_pit = S.in_arena or S.in_arena_building or next(S.arena_fighters) ~= nil
+                local in_pit = S.in_arena or S.in_arena_building
                 if in_pit then
                     if mi then
                         lines[#lines+1] = '<font color="'..mi.color..'">'..mi.full..'</font>'
@@ -6877,4 +6904,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.30 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.31 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
