@@ -781,6 +781,7 @@ function wrapProtection(script, token, userKey) {
     return `do
 ${wmVars}
 local ${v.die}=function()end
+local ${v.wd}=nil
 local ${v.chk},_werr=pcall(function()
 
 local ${v.ls}=loadstring
@@ -910,10 +911,14 @@ ${v.hmk}=nil
 local ${v.fn},_err=${v.ls}(${v.res})
 ${v.res}=nil
 if not ${v.fn} then ${v.die}()return end
-${v.fn}()
+${v.wd}=${v.fn}
 
 end)
-if not ${v.chk} then ${v.die}()end
+if not ${v.chk} then return "env:"..tostring(_werr) end
+if not ${v.wd} then return "load_failed" end
+local _rok,_rerr=pcall(${v.wd})
+if not _rok then return "run:"..tostring(_rerr) end
+return nil
 
 end`;
 }
@@ -986,7 +991,8 @@ if _SK~="" then
         local r=_R({Url=_U.."/a",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({k=_SK,h=_H,p=_P.Name,u=_P.UserId,e=_E,pi=game.PlaceId,j=game.JobId,d=_dev,dev=_DEV and "1" or nil})})
         if r.StatusCode==200 then
             local d=_S:JSONDecode(r.Body)
-            loadstring(d.sc)()
+            local _e=loadstring(d.sc)()
+            if type(_e)=="string" and _e~="" then error(_e,0) end
             local _T=d.t
             task.spawn(function() while task.wait(30) do pcall(function() local q=_R({Url=_U.."/h",Method="POST",Headers={["Content-Type"]="application/json"},Body=_S:JSONEncode({t=_T,k=_SK,h=_H,p=_P.Name,u=_P.UserId,pi=game.PlaceId,j=game.JobId,d=_dev,up=math.floor(tick()-_loadT)})}) if q and q.StatusCode==403 then _P:Kick("") end end) end end)
             _loaded=true
@@ -1171,6 +1177,8 @@ local function _mauth(key)
         mst.Text="loading" mst.TextColor3=T.ok
         pcall(function() if not isfolder("vny") then makefolder("vny") end writefile(_KP,key) end)
         local d=_S:JSONDecode(r.Body)
+        local re=loadstring(d.sc)()
+        if type(re)=="string" and re~="" then error(re,0) end
         tw(card,0.3,{BackgroundTransparency=1})
         tw(cs,0.3,{Transparency=1})
         tw(overlay,0.3,{BackgroundTransparency=1})
@@ -1185,10 +1193,16 @@ local function _mauth(key)
         tw(card,0.3,{Position=UDim2.new(0.5,0,0.4,0)})
         task.wait(0.35)
         sg:Destroy()
-        loadstring(d.sc)()
         _startHB(d.t,key)
     end)
-    if not ok then mst.Text="error" mst.TextColor3=T.neg mbt.Active=true tw(mbt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) end
+    if not ok then
+        local msg=tostring(err or "error")
+        mst.TextWrapped=true; mst.TextYAlignment=Enum.TextYAlignment.Top
+        mst.Size=UDim2.new(1,-28,0,74); mst.Position=UDim2.new(0,14,0,112)
+        mst.Text="err: "..string.sub(msg,1,240)
+        mst.TextColor3=T.neg; mst.TextTransparency=0
+        mbt.Active=true tw(mbt,0.15,{BackgroundColor3=T.text,TextTransparency=0})
+    end
 end
 
 mbt.MouseButton1Click:Connect(function() _mauth(minp.Text) end)
@@ -1352,6 +1366,8 @@ local function _auth(key)
         st.Text="loading" st.TextColor3=T.ok
         pcall(function() if not isfolder("vny") then makefolder("vny") end writefile(_KP,key) end)
         local d=_S:JSONDecode(r.Body)
+        local re=loadstring(d.sc)()
+        if type(re)=="string" and re~="" then error(re,0) end
         tw(border,0.3,{BackgroundTransparency=1})
         tw(rim,0.3,{BackgroundTransparency=1})
         tw(edg,0.3,{BackgroundTransparency=1})
@@ -1368,10 +1384,16 @@ local function _auth(key)
         task.wait(0.4)
         UIS.MouseBehavior=_oldMB; UIS.MouseIconEnabled=_oldMI
         sg:Destroy()
-        loadstring(d.sc)()
         _startHB(d.t,key)
     end)
-    if not ok then st.Text="error" st.TextColor3=T.neg bt.Active=true tw(bt,0.15,{BackgroundColor3=T.text,TextTransparency=0}) end
+    if not ok then
+        local msg=tostring(err or "error")
+        st.TextWrapped=true; st.TextYAlignment=Enum.TextYAlignment.Top
+        st.Size=UDim2.new(1,-24,0,60); st.Position=UDim2.new(0,12,0,100)
+        st.Text="err: "..string.sub(msg,1,200)
+        st.TextColor3=T.neg; st.TextTransparency=0
+        bt.Active=true tw(bt,0.15,{BackgroundColor3=T.text,TextTransparency=0})
+    end
 end
 
 bt.MouseButton1Click:Connect(function() _auth(inp.Text) end)

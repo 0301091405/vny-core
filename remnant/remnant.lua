@@ -50,7 +50,10 @@ local _isMobile = UIS.TouchEnabled and (not UIS.KeyboardEnabled or not UIS.Mouse
 -- game's native InputDispatcher — bypasses VIM, no layout switch
 local _inputDispatcher = nil
 pcall(function()
-    _inputDispatcher = require(LP:WaitForChild("PlayerScripts"):WaitForChild("Utils"):WaitForChild("InputDispatcher"))
+    local _ps = LP:WaitForChild("PlayerScripts", 5)
+    local _utils = _ps and _ps:WaitForChild("Utils", 3)
+    local _idisp = _utils and _utils:WaitForChild("InputDispatcher", 3)
+    if _idisp then _inputDispatcher = require(_idisp) end
 end)
 
 local gui_parent; pcall(function() gui_parent = gethui() end)
@@ -2639,7 +2642,9 @@ do
         local sync = cr and cr:FindFirstChild("RequestFragmentSync")
         if not ev or not sync then
             local ok, rems = pcall(function()
-                return require(rs:WaitForChild("Shared"):WaitForChild("RemoteEvents"))
+                local sh = rs:WaitForChild("Shared", 5)
+                local re = sh and sh:WaitForChild("RemoteEvents", 5)
+                return re and require(re)
             end)
             if ok and type(rems) == "table" then
                 ev = ev or rems.UpdateFragmentCount
@@ -5575,7 +5580,10 @@ do
             end
         end)
         pcall(function()
-            local CR = require(game:GetService("ReplicatedStorage"):WaitForChild("Shared"):WaitForChild("CombatRecovery"))
+            local _sh = game:GetService("ReplicatedStorage"):WaitForChild("Shared", 5)
+            local _cr = _sh and _sh:WaitForChild("CombatRecovery", 5)
+            local CR = _cr and require(_cr)
+            if not CR then return end
             if not CR._vny_wrap then
                 CR._vny_wrap = true
                 local orig_begin = CR.Begin
@@ -5653,14 +5661,20 @@ do
         local out = {}
         local RS = game:GetService("ReplicatedStorage")
         local rigs_root = nil
-        pcall(function() rigs_root = RS:WaitForChild("Weapons"):FindFirstChild("Skins") end)
+        pcall(function()
+            local wroot = RS:WaitForChild("Weapons", 5)
+            if wroot then rigs_root = wroot:FindFirstChild("Skins") end
+        end)
         local function has_rig(weapon, skin)
             if skin == "default" then return true end
             if not rigs_root then return false end
             local f = rigs_root:FindFirstChild(weapon)
             return f ~= nil and f:FindFirstChild(tostring(skin) .. "Rig") ~= nil
         end
-        local ok_wd, WD = pcall(function() return require(RS:WaitForChild("WeaponData")) end)
+        local ok_wd, WD = pcall(function()
+            local wdm = RS:WaitForChild("WeaponData", 5)
+            return wdm and require(wdm)
+        end)
         for _, w in ipairs(SKIN_WEAPON_ORDER) do
             local wd = nil
             if ok_wd and WD and WD.GetWeapon then
