@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.25
-    smart counter (weapon+exhaustion aware) | auto-collect fragments
+    VNY // REMNANT v5.26
+    smart counter (weapon+exhaustion aware) | auto-collect fragments | weightless fragments
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
     whitelist flash tween fix | arena HUD plain text fix | Drawing API robust check
@@ -195,6 +195,7 @@ local DEFAULT_CFG = {
     arena_hud_scale = 12,
     -- misc
     auto_collect   = true,   -- auto-collect fragments when within pickup range
+    weightless_fragments = true, -- remove fragment carry sprint slow (client-side)
     skin_changer   = false,  -- visual weapon skin changer (client-side only)
     no_fall_stun   = false,  -- ignore client fall stun
     fast_draw      = false,  -- faster weapon draw (client recovery + animation speed)
@@ -1760,6 +1761,92 @@ task.spawn(function()
         task.wait(0.25)
     end
 end)
+
+------------ weightless fragments (remove carry sprint slow) ------------
+-- Game MovementController.UpdateFragmentCount(n) feeds MovementRules.Speed:
+--   sprint speed *= 1 - min(n * FRAGMENT_SPRINT_PENALTY_PER_FRAGMENT, FRAGMENT_MAX_SPRINT_PENALTY)
+--   = 1 - min(n * 0.03, 0.6)
+-- The controller keeps that count in a module local. We mirror the real count from
+-- UpdateFragmentCount / RequestFragmentSync, and while the toggle is on we push 0
+-- into the controller; the toggle-off restores the real count.
+local apply_weightless_fragments
+do
+    local wf_mc = nil
+    local wf_real_count = 0
+
+    local function wf_try_require()
+        if wf_mc then return wf_mc end
+        pcall(function()
+            local ps = LP:FindFirstChild("PlayerScripts") or LP:WaitForChild("PlayerScripts", 5)
+            local controllers = ps and ps:FindFirstChild("Controllers")
+            local mc = controllers and controllers:FindFirstChild("MovementController")
+            if not mc then return end
+            local mod = require(mc)
+            if type(mod) == "table" and type(mod.UpdateFragmentCount) == "function" then
+                wf_mc = mod
+            end
+        end)
+        return wf_mc
+    end
+
+    local function wf_push()
+        local mc = wf_try_require()
+        if not mc then return end
+        pcall(function()
+            mc.UpdateFragmentCount(C.weightless_fragments and 0 or wf_real_count)
+        end)
+    end
+    apply_weightless_fragments = wf_push
+
+    local function wf_set_real(n)
+        n = tonumber(n) or 0
+        if n < 0 then n = 0 end
+        wf_real_count = n
+        wf_push()
+    end
+
+    local function wf_bind_remotes()
+        local rs = game:GetService("ReplicatedStorage")
+        local cr = rs:FindFirstChild("CombatRemotes")
+        local ev = cr and cr:FindFirstChild("UpdateFragmentCount")
+        local sync = cr and cr:FindFirstChild("RequestFragmentSync")
+        if not ev or not sync then
+            local ok, rems = pcall(function()
+                return require(rs:WaitForChild("Shared"):WaitForChild("RemoteEvents"))
+            end)
+            if ok and type(rems) == "table" then
+                ev = ev or rems.UpdateFragmentCount
+                sync = sync or rems.RequestFragmentSync
+            end
+        end
+        if ev and ev:IsA("RemoteEvent") then
+            S.conns.wf_frag = ev.OnClientEvent:Connect(function(who, count)
+                if who == LP then wf_set_real(count) end
+            end)
+        end
+        if sync and sync:IsA("RemoteFunction") then
+            task.spawn(function()
+                local ok, counts = pcall(function() return sync:InvokeServer() end)
+                if ok and type(counts) == "table" and counts[LP] ~= nil then
+                    wf_set_real(counts[LP])
+                end
+            end)
+        end
+    end
+
+    task.spawn(function()
+        wf_try_require()
+        wf_bind_remotes()
+        wf_push()
+        while S.running do
+            if C.weightless_fragments then
+                local mc = wf_try_require()
+                if mc then pcall(function() mc.UpdateFragmentCount(0) end) end
+            end
+            task.wait(0.15)
+        end
+    end)
+end
 
 local get_weapon_name  -- forward declaration (defined in weapon detection section)
 
@@ -4743,6 +4830,10 @@ local function build_menu()
     -- automation + system
     local gb_auto = make_groupbox(mp, "automation", UDim2.new(0, 0, 0, social_h + 12), UDim2.new(0, hw, 0, content_h - social_h - 16))
     make_toggle(gb_auto, "auto collect fragments", C.auto_collect, 0, function(v) C.auto_collect = v end)
+    make_toggle(gb_auto, "weightless fragments", C.weightless_fragments, 3, function(v)
+        C.weightless_fragments = v
+        if apply_weightless_fragments then apply_weightless_fragments() end
+    end)
     make_toggle(gb_auto, "no fall stun", C.no_fall_stun, 1, function(v) C.no_fall_stun = v end)
     make_toggle(gb_auto, "faster weapon draw", C.fast_draw, 2, function(v) C.fast_draw = v end)
     -- whitelist (right column, full height)
@@ -4923,7 +5014,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.25 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.26 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6256,6 +6347,10 @@ local function build_mobile_menu()
 
     mob_section(cfp, "automation", 10)
     mob_toggle(cfp, "auto collect fragments", C.auto_collect, 11, function(v) C.auto_collect = v end)
+    mob_toggle(cfp, "weightless fragments", C.weightless_fragments, 14, function(v)
+        C.weightless_fragments = v
+        if apply_weightless_fragments then apply_weightless_fragments() end
+    end)
     mob_toggle(cfp, "no fall stun", C.no_fall_stun, 12, function(v) C.no_fall_stun = v end)
     mob_toggle(cfp, "faster weapon draw", C.fast_draw, 13, function(v) C.fast_draw = v end)
 
@@ -6280,7 +6375,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.25 · VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.26 · VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6621,6 +6716,7 @@ build_hud = function()
                 add("Auto Dodge", C.dodge_on)
                 add("Auto Unsheathe", C.auto_unsheathe)
                 add("Auto Collect", C.auto_collect)
+                add("Weightless Fragments", C.weightless_fragments)
                 add("Auto Counter", C.auto_counter)
                 if C.auto_counter then
                     add("Smart Counter", C.smart_counter)
@@ -6739,4 +6835,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.25 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.26 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
