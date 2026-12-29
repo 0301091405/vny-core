@@ -1,5 +1,6 @@
 --[[
-    VNY // REMNANT v5.29
+    VNY // REMNANT v5.30
+    v5.30: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -600,146 +601,185 @@ end
 -- one-shot PitHud structure dump (fires once per session when debug on)
 local _pit_dumped = false
 
--- pit mode classification: raw header text → { short, color }
+-- pit mode classification: raw header text -> { short, full, color }
 local PIT_MODES = {
-    ["KING OF THE PIT"] = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
-    ["KING"]            = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
-    ["LAST MAN STANDING"]= { short = "LMS",  full = "Last Man Standing", color = "#e5484d" },
-    ["LMS"]             = { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
-    ["THE PIT"]         = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
-    ["PIT"]             = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
-    ["TEAM"]            = { short = "TEAM", full = "Team",               color = "#4dabf7" },
-    ["DOUBLES"]         = { short = "2v2",  full = "Doubles",            color = "#4dabf7" },
-    ["CREW"]            = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
+    ["KING OF THE PIT"]  = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
+    ["KING"]             = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
+    ["LAST MAN STANDING"]= { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
+    ["LMS"]              = { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
+    ["CREW BATTLE"]      = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
+    ["CREW"]             = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
+    ["TEAM ELIMINATION"] = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
+    ["TEAM"]             = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
+    ["DOUBLES"]          = { short = "2v2",  full = "Doubles",            color = "#4dabf7" },
+    ["DUEL"]             = { short = "1v1",  full = "Duel",               color = "#e5484d" },
+    ["THE PIT"]          = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
+    ["PIT"]              = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
 }
+local PIT_MODE_KEYS = {}
+for k in pairs(PIT_MODES) do PIT_MODE_KEYS[#PIT_MODE_KEYS + 1] = k end
+table.sort(PIT_MODE_KEYS, function(a, b) return #a > #b end)
 
 local function classify_pit_mode(raw)
-    if raw == "" then return nil end
-    -- exact match first
+    if raw == nil or raw == "" then return nil end
+    raw = string.upper(tostring(raw))
     local m = PIT_MODES[raw]
     if m then return m end
-    -- partial match (header might have extra text like "KING OF THE PIT - ROUND 2")
-    for key, info in pairs(PIT_MODES) do
-        if raw:find(key, 1, true) then return info end
+    -- longest key first: "KING OF THE PIT" must win over "PIT"
+    for _, key in ipairs(PIT_MODE_KEYS) do
+        if raw:find(key, 1, true) then return PIT_MODES[key] end
     end
-    -- unknown mode — still show it
     return { short = raw:sub(1, 8), full = raw, color = "#b5b5b5" }
+end
+
+-- PitRotation.mode (camelCase from server JSON) -> display header
+local PIT_ROTATION_MODE = {
+    King = "KING OF THE PIT", Crew = "CREW BATTLE", Team = "TEAM ELIMINATION",
+    LMS = "LAST MAN STANDING", LMSCup = "LAST MAN STANDING",
+    Doubles = "DOUBLES", DoublesCup = "DOUBLES", Duel = "DUEL", Pit = "DUEL",
+}
+
+local function pit_phase_label(phase)
+    phase = tostring(phase or "")
+    if phase == "Live" then return "LIVE" end
+    if phase == "Countdown" then return "GET READY" end
+    if phase == "Voting" then return "VOTING" end
+    if phase == "Waiting" then return "WAITING" end
+    return phase ~= "" and string.upper(phase) or ""
+end
+
+local function pit_status_suffix()
+    local phase = S.pit_phase or ""
+    local secs = S.pit_seconds
+    if phase ~= "" and type(secs) == "number" and (phase == "LIVE" or phase == "GET READY") then
+        return string.format("%s %d:%02d", phase, math.floor(secs / 60), secs % 60)
+    end
+    return phase
+end
+
+local function read_pit_rotation()
+    local rs = game:GetService("ReplicatedStorage")
+    local raw = rs:GetAttribute("PitRotation")
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local hs = game:GetService("HttpService")
+    local ok, data = pcall(function() return hs:JSONDecode(raw) end)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+local function pit_pick_nearest(char_map)
+    local opp, best
+    local my = LP.Character
+    local my_hrp = my and my:FindFirstChild("HumanoidRootPart")
+    for char in pairs(char_map) do
+        if char and char.Parent then
+            local r = char:FindFirstChild("HumanoidRootPart")
+            local h = char:FindFirstChildOfClass("Humanoid")
+            if r and h and h.Health > 0 then
+                local d = my_hrp and (r.Position - my_hrp.Position).Magnitude or 0
+                if not best or d < best then best = d; opp = char end
+            end
+        end
+    end
+    return opp
 end
 
 local function detect_arena_gui()
     local now = tick()
-    if now - S.arena_check < 0.5 then return end
+    if now - S.arena_check < 0.35 then return end
     S.arena_check = now
 
     local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then
-        S.in_arena = false; S.arena_opp = nil; S.arena_fighters = {}
-        return
+    local pit_hud = pg and pg:FindFirstChild("PitHud")
+    local hud_enabled = false
+    if pit_hud and pit_hud:IsA("ScreenGui") then
+        pcall(function() hud_enabled = pit_hud.Enabled end)
     end
 
-    local pit_hud = pg:FindFirstChild("PitHud")
-    if not pit_hud or not pit_hud:IsA("ScreenGui") then
-        S.in_arena = false; S.in_arena_building = false
-        S.arena_opp = nil; S.arena_fighters = {}
-        return
-    end
+    -- AUTHORITATIVE: server replicates full pit state in ReplicatedStorage.PitRotation JSON
+    local data = read_pit_rotation()
+    if data then
+        S.pit_data = data
+        S.pit_phase = pit_phase_label(data.phase)
+        S.pit_seconds = type(data.seconds) == "number" and data.seconds or nil
+        local mode_raw = data.mode
+        if type(mode_raw) == "string" and mode_raw ~= "" then
+            S.arena_mode = PIT_ROTATION_MODE[mode_raw] or string.upper(mode_raw)
+        end
+        S.in_arena_building = hud_enabled == true
 
-    -- check if enabled (disabled = outside pit building)
-    local enabled = true
-    pcall(function() enabled = pit_hud.Enabled end)
-    if not enabled then
-        S.in_arena = false; S.in_arena_building = false
-        S.arena_opp = nil; S.arena_fighters = {}
-        return
-    end
-
-    -- PitHud enabled → inside the pit building
-    S.in_arena_building = true
-
-    -- dump PitHud structure once (always, not just debug — for diagnostics)
-    if not _pit_dumped then
-        _pit_dumped = true
-        pcall(function()
-            local lines = {"[arena] PitHud dump:"}
-            for _, d in pairs(pit_hud:GetDescendants()) do
-                local info = "  " .. d:GetFullName() .. " [" .. d.ClassName .. "]"
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
-                    info = info .. " text=\"" .. (d.Text or "") .. "\" vis=" .. tostring(d.Visible)
-                elseif d:IsA("GuiObject") then
-                    info = info .. " vis=" .. tostring(d.Visible)
+        local fighters = {}
+        local i_am_fighter, my_alive = false, false
+        if type(data.fighters) == "table" then
+            for _, f in ipairs(data.fighters) do
+                if type(f) == "table" and f.id ~= nil then
+                    local alive = f.alive ~= false
+                    local p = Players:GetPlayerByUserId(f.id)
+                    if p and p ~= LP and p.Character and alive then
+                        fighters[p.Character] = true
+                    end
+                    if f.id == LP.UserId then
+                        i_am_fighter = true
+                        my_alive = alive
+                    end
                 end
-                lines[#lines+1] = info
             end
-            print(table.concat(lines, "\n"))
-        end)
+        end
+        S.arena_fighters = fighters
+        S.arena_opp = pit_pick_nearest(fighters)
+        S.in_arena = i_am_fighter and my_alive
+        return
     end
 
-    -- === PHASE 1: collect all visible text from PitHud ===
-    -- game may rename children; scan all TextLabels instead of hardcoded names
-    local all_texts = {}     -- { text = true } set of all visible non-empty TextLabel texts
-    local header_text = ""   -- best mode header candidate
+    -- FALLBACK: older/custom servers without PitRotation attribute -> parse PitHud labels
+    S.pit_data = nil; S.pit_phase = nil; S.pit_seconds = nil
+    S.in_arena_building = hud_enabled == true
+    if not hud_enabled or not pit_hud then
+        S.in_arena = false; S.arena_opp = nil; S.arena_fighters = {}
+        if not hud_enabled then S.arena_mode = "" end
+        return
+    end
 
+    local all_texts = {}
     pcall(function()
-        for _, d in pairs(pit_hud:GetDescendants()) do
+        for _, d in ipairs(pit_hud:GetDescendants()) do
             if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
-                local txt = (d.Text or ""):match("^%s*(.-)%s*$")  -- trim
-                if txt ~= "" then
-                    all_texts[txt] = true
-                end
+                local txt = (d.Text or ""):match("^%s*(.-)%s*$")
+                if txt ~= "" then all_texts[#all_texts + 1] = txt end
             end
         end
     end)
 
-    -- find mode header: prefer known pit mode keywords, fallback to longest uppercase
-    local best_score = 0
-    for txt in pairs(all_texts) do
-        local up = txt:upper()
-        -- known mode keyword → highest priority
-        if PIT_MODES[up] then
-            if #up > best_score or best_score < 100 then
-                header_text = up; best_score = 100 + #up
-            end
-        else
-            -- partial keyword match
-            for key in pairs(PIT_MODES) do
-                if up:find(key, 1, true) and best_score < 100 then
-                    header_text = up; best_score = 50 + #up; break
-                end
-            end
-            -- fallback: uppercase text ≤ 25 chars
-            if up == txt and #txt <= 25 and #txt > best_score and best_score < 50 then
-                header_text = up; best_score = #up
+    local header_text, best_len = "", 0
+    for _, txt in ipairs(all_texts) do
+        local up = string.upper(txt)
+        local key = PIT_MODES[up] and up or nil
+        if not key then
+            for _, k in ipairs(PIT_MODE_KEYS) do
+                if up:find(k, 1, true) then key = k; break end
             end
         end
+        if key and #key > best_len then best_len = #key; header_text = key end
     end
-
     S.arena_mode = header_text
 
-    -- === PHASE 2: match texts against known players ===
+    local function has_name(txt, pname)
+        if type(pname) ~= "string" or #pname < 3 then return false end
+        return string.find(string.lower(txt), string.lower(pname), 1, true) ~= nil
+    end
     local fighters = {}
-    local my_name = LP.Name
-    local display_name = LP.DisplayName
     local i_am_fighting = false
-    local opponent_char = nil
-
-    -- check all text entries against all players (robust: doesn't depend on gui structure)
-    for txt in pairs(all_texts) do
-        if txt == my_name or txt == display_name then
+    for _, txt in ipairs(all_texts) do
+        if has_name(txt, LP.Name) or has_name(txt, LP.DisplayName) then
             i_am_fighting = true
         else
             for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= LP and (p.Name == txt or p.DisplayName == txt) then
-                    if p.Character then
-                        fighters[p.Character] = true
-                        opponent_char = p.Character
-                    end
-                    break
+                if p ~= LP and (has_name(txt, p.Name) or has_name(txt, p.DisplayName)) then
+                    if p.Character then fighters[p.Character] = true end
                 end
             end
         end
     end
-
-    -- fallback 1: outline detection (FragmentHighlight on other players)
     if not i_am_fighting then
         pcall(function()
             for _, p in ipairs(Players:GetPlayers()) do
@@ -754,51 +794,31 @@ local function detect_arena_gui()
             end
         end)
     end
-
-    -- fallback 2: weapon equipped = fighter not spectator
     if not i_am_fighting and LP.Character then
-        pcall(function()
-            for _, obj in pairs(LP.Character:GetChildren()) do
-                if obj:IsA("Tool") then
-                    i_am_fighting = true
+        local drawn = LP.Character:GetAttribute("WeaponDrawn") == true
+        if not drawn then
+            for _, obj in ipairs(LP.Character:GetChildren()) do
+                if obj:IsA("Tool") or (obj:IsA("Model") and obj.Name:find("Rig$")) then
+                    drawn = true
                     break
                 end
             end
-        end)
+        end
+        if drawn then i_am_fighting = true end
     end
-
-    -- any other player names found in PitHud text = match is happening
-    local has_other_names = next(fighters) ~= nil
-
+    local opp = pit_pick_nearest(fighters)
     if i_am_fighting then
         S.in_arena = true
-        S.arena_opp = opponent_char
+        S.arena_opp = opp
         S.arena_fighters = fighters
-        if C.debug then dbg("arena: fighting" .. (header_text ~= "" and " [" .. header_text .. "]" or "")
-            .. (opponent_char and " vs " .. opponent_char.Name or "")) end
-    elseif has_other_names then
-        -- other player names found but not ours: spectating
+    elseif next(fighters) ~= nil then
         S.in_arena = false
         S.arena_opp = nil
         S.arena_fighters = fighters
-        if C.debug then dbg("arena: spectating") end
     else
-        -- PitHud is enabled but no recognizable player names
-        -- could be: GUI restructured, or truly no match, or our text detection missed it
-        -- check if any text in PitHud looks like it could be a match indicator
-        local has_vs = false
-        for txt in pairs(all_texts) do
-            if txt:find("[Vv][Ss]") or txt:find("[Vv][Ss]%.") or txt:find("FIGHT") or txt:find("ROUND") then
-                has_vs = true; break
-            end
-        end
-        if has_vs then
-            -- match text detected but couldn't resolve names → assume fighting
-            S.in_arena = true; S.arena_opp = nil; S.arena_fighters = {}
-            if C.debug then dbg("arena: match text found — defaulting to fighting") end
-        else
-            S.in_arena = false; S.arena_opp = nil; S.arena_fighters = {}
-        end
+        S.in_arena = false
+        S.arena_opp = nil
+        S.arena_fighters = {}
     end
 end
 
@@ -2731,15 +2751,9 @@ end)
 
 ------------ combat engine (arena-aware, multi-threat) ------------
 local function should_react(char)
-    -- ARENA (we're fighting): only react to arena opponent
-    if S.in_arena and S.arena_opp then
-        return char == S.arena_opp
-    end
-    -- SPECTATING: skip arena fighters entirely (they can't hit us)
-    if S.arena_fighters[char] then
-        return false
-    end
-    -- TEAM MODE: skip teammates (their attacks don't damage us)
+    -- PIT: never filter by arena_opp / arena_fighters. Private servers and
+    -- multi-fighter modes (Crew/Team/Doubles/LMS/King) have several enemies and
+    -- a stale/spectating detection must never disable auto-parry.
     if is_party_member(char) then
         return false
     end
@@ -2835,9 +2849,8 @@ local function combat_tick()
         S._was_drawn = drawn
     end
 
-    -- skip combat ONLY when confirmed spectating (other fighters detected, we're not one)
-    -- if detection is inconclusive (no fighters found), let combat run normally
-    if S.in_arena_building and not S.in_arena and next(S.arena_fighters) then return end
+    -- PIT: never skip the combat loop during spectating/ambiguous pit detection;
+    -- the threat gate already filters what actually reaches us.
 
     -- pistol windup processing: remote-based timing (more reliable than anim detection)
     -- PistolShotWindup fires at start of enemy aim, 0.38-0.60s BEFORE shot
@@ -5023,7 +5036,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.29 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.30 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -5130,18 +5143,26 @@ local function build_menu()
             if s then
                 local mode
                 local mi = classify_pit_mode(S.arena_mode)
+                local phase = pit_status_suffix()
                 if S.in_arena then
                     local label = mi and mi.short or "PIT"
                     local clr = mi and mi.color or "#e5484d"
                     mode = '<font color="'..clr..'">'..label..'</font>'
-                elseif next(S.arena_fighters) then
-                    mode = '<font color="#b5b5b5">spectating</font>'
+                    if phase ~= "" then mode = mode .. ' <font color="#d0d0d0">'..phase..'</font>' end
+                elseif S.in_arena_building and next(S.arena_fighters) then
+                    local label = mi and mi.short or "PIT"
+                    local clr = mi and mi.color or "#b5b5b5"
+                    mode = '<font color="'..clr..'">'..label..'</font> <font color="#b5b5b5">spectating</font>'
+                elseif S.in_arena_building and mi then
+                    mode = '<font color="'..mi.color..'">'..mi.short..'</font>'
                 else
                     mode = "street"
                 end
                 local target = ""
                 if S.in_arena and S.arena_opp then
-                    target = " vs " .. S.arena_opp.Name
+                    local n = 0
+                    for _ in pairs(S.arena_fighters) do n = n + 1 end
+                    target = " vs " .. S.arena_opp.Name .. (n > 1 and (" +"..(n-1)) or "")
                 end
                 local txt = fmt('%s%s  |  P:<font color="#ffffff">%d</font> D:%d F:%d  |  %d ent',
                     mode, target, S.parries, S.dodges, S.feints, #S.combat_ents)
@@ -6444,14 +6465,25 @@ local function build_mobile_menu()
             if s then
                 local mode
                 local mi = classify_pit_mode(S.arena_mode)
+                local phase = pit_status_suffix()
                 if S.in_arena then
                     local label = mi and mi.short or "PIT"
                     local clr = mi and mi.color or "#e5484d"
                     mode = '<font color="'..clr..'">'..label..'</font>'
-                elseif next(S.arena_fighters) then mode = '<font color="#b5b5b5">spectating</font>'
+                    if phase ~= "" then mode = mode .. ' <font color="#d0d0d0">'..phase..'</font>' end
+                elseif S.in_arena_building and next(S.arena_fighters) then
+                    local label = mi and mi.short or "PIT"
+                    local clr = mi and mi.color or "#b5b5b5"
+                    mode = '<font color="'..clr..'">'..label..'</font> <font color="#b5b5b5">spectating</font>'
+                elseif S.in_arena_building and mi then
+                    mode = '<font color="'..mi.color..'">'..mi.short..'</font>'
                 else mode = "street" end
                 local target = ""
-                if S.in_arena and S.arena_opp then target = " vs " .. S.arena_opp.Name end
+                if S.in_arena and S.arena_opp then
+                    local n = 0
+                    for _ in pairs(S.arena_fighters) do n = n + 1 end
+                    target = " vs " .. S.arena_opp.Name .. (n > 1 and (" +"..(n-1)) or "")
+                end
                 local txt = fmt('%s%s  |  P:<font color="#ffffff">%d</font> D:%d F:%d  |  %d ent',
                     mode, target, S.parries, S.dodges, S.feints, #S.combat_ents)
                 if txt ~= last_st then s.Text = txt; last_st = txt end
@@ -6771,50 +6803,51 @@ build_hud = function()
                 local lines = {}
                 local plain = {}
                 local mi = classify_pit_mode(S.arena_mode)
-                if S.in_arena then
+                local phase = pit_status_suffix()
+                local in_pit = S.in_arena or S.in_arena_building or next(S.arena_fighters) ~= nil
+                if in_pit then
                     if mi then
                         lines[#lines+1] = '<font color="'..mi.color..'">'..mi.full..'</font>'
                         plain[#plain+1] = mi.full
+                    elseif S.in_arena_building then
+                        lines[#lines+1] = '<font color="#e5484d">Pit</font>'
+                        plain[#plain+1] = "Pit"
                     end
-                    if S.arena_opp then
-                        local opp_name = S.arena_opp.Name or "?"
-                        lines[#lines+1] = '<font color="#e5484d">vs '..opp_name..'</font>'
-                        plain[#plain+1] = "vs " .. opp_name
+                    if phase ~= "" then
+                        lines[#lines+1] = '<font color="#d0d0d0">'..phase..'</font>'
+                        plain[#plain+1] = phase
                     end
-                    local n_fighters = 0
-                    for _ in pairs(S.arena_fighters) do n_fighters = n_fighters + 1 end
-                    if n_fighters > 1 then
-                        lines[#lines+1] = '<font color="#aaaaaa">'..n_fighters..' opponents</font>'
-                        plain[#plain+1] = n_fighters .. " opponents"
-                    end
-                elseif S.in_arena_building and next(S.arena_fighters) then
-                    if mi then
-                        lines[#lines+1] = '<font color="'..mi.color..'">'..mi.full..'</font>'
-                        plain[#plain+1] = mi.full
-                    end
-                    local names = {}
-                    for char in pairs(S.arena_fighters) do
-                        if char and char.Parent then names[#names+1] = char.Name end
-                    end
-                    if #names >= 2 then
-                        lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' vs '..names[2]..'</font>'
-                        plain[#plain+1] = names[1] .. " vs " .. names[2]
-                    elseif #names == 1 then
-                        lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' fighting</font>'
-                        plain[#plain+1] = names[1] .. " fighting"
-                    end
-                    lines[#lines+1] = '<font color="#666666">spectating</font>'
-                    plain[#plain+1] = "spectating"
-                elseif S.in_arena_building then
-                    lines[#lines+1] = '<font color="#555555">Pit</font>'
-                    plain[#plain+1] = "Pit"
-                    if mi then
-                        lines[#lines+1] = '<font color="'..mi.color..'">'..mi.full..'</font>'
-                        plain[#plain+1] = mi.full
+                    if S.in_arena then
+                        if S.arena_opp then
+                            local opp_name = S.arena_opp.Name or "?"
+                            local n_fighters = 0
+                            for _ in pairs(S.arena_fighters) do n_fighters = n_fighters + 1 end
+                            local extra = n_fighters > 1 and (" +"..(n_fighters-1)) or ""
+                            lines[#lines+1] = '<font color="#e5484d">vs '..opp_name..extra..'</font>'
+                            plain[#plain+1] = "vs " .. opp_name .. extra
+                        end
+                    elseif next(S.arena_fighters) then
+                        local names = {}
+                        for char in pairs(S.arena_fighters) do
+                            if char and char.Parent then names[#names+1] = char.Name end
+                        end
+                        if #names >= 2 then
+                            local extra = #names > 2 and (" +"..(#names-2)) or ""
+                            lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' vs '..names[2]..extra..'</font>'
+                            plain[#plain+1] = names[1] .. " vs " .. names[2] .. extra
+                        elseif #names == 1 then
+                            lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' fighting</font>'
+                            plain[#plain+1] = names[1] .. " fighting"
+                        end
+                        lines[#lines+1] = '<font color="#666666">spectating</font>'
+                        plain[#plain+1] = "spectating"
+                    elseif S.in_arena_building then
+                        lines[#lines+1] = '<font color="#666666">in pit</font>'
+                        plain[#plain+1] = "in pit"
                     end
                 end
                 local rich = table.concat(lines, "\n")
-                local vis = C.arena_hud_visible and S.in_arena_building
+                local vis = C.arena_hud_visible and in_pit
                 if rich ~= last_arena_rich then
                     arena_lbl.Text = rich
                     arena_shadow.Text = table.concat(plain, "\n")
@@ -6844,4 +6877,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.29 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.30 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
