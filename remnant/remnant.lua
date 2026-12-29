@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.37
-    v5.37: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
+    VNY // REMNANT v5.38
+    v5.38: codebase upgrade (config v2 auto-load/save, pvp-safe auto parry disable, reactive auto unsheathe, guard engine, pit & social fixes)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -137,7 +137,7 @@ local MAX_BLOCK_HOLD = 1.2   -- safety: force-release if block stuck longer than
 -- lower = block closer to hit = MORE post-hit deflect margin
 -- plead 0.09 → block 90ms early → 90ms of deflect AFTER hit (centered in window)
 local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hitStart
-local PARRY_LEAD_MAX = 0.09  -- hard cap
+local PARRY_LEAD_MAX = 0.22  -- hard cap (RTT-adaptive lead, rolling refresh covers the window)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
 local GUARD_TAIL       = 0.12   -- keep guard held this long after the contact window closes
@@ -1379,6 +1379,7 @@ end
 -- true only if the swing is still aimed at us (or is a real spin / wide sweep)
 local function guard_aim_ok(d, now)
     if not d or not d.char then return true, 0, 0 end
+    if d.npc then return true, 0, 0 end
     local dot, spin = _guard_note_look(d.char, now)
     d.last_dot = dot
     d.last_spin = spin
@@ -1513,6 +1514,7 @@ local function guard_demand(key, press_at, win_start, win_end, label, opts)
         if opts.block_only then d.block_only = true end
         if opts.force_fresh then d.force_fresh = true end
         if opts.npc then d.npc = true; d.zombie = (opts.zombie == true) end
+        if opts.anim_id then d.anim_id = opts.anim_id end
     end
     local d = G.demands[key]
     if d then
@@ -1759,6 +1761,35 @@ local function guard_tick(now)
         end
     end
     if _npc_pruned and next(G.demands) == nil then G.hold_until = 0 end
+
+    -- drop future demands whose attack animation already stopped
+    -- (feint in the Naginata gap, interrupted swing, stunned/dead attacker)
+    local _anim_pruned = false
+    for k, d in pairs(G.demands) do
+        if d.char and d.anim_id and d.win_start > now + 0.03 then
+            local keep = false
+            if d.char.Parent then
+                local a = get_anim and get_anim(d.char)
+                if a then
+                    local ok, trs = pcall(a.GetPlayingAnimationTracks, a)
+                    if ok and type(trs) == "table" then
+                        for _, tr in ipairs(trs) do
+                            if tr.Animation and tr.Animation.AnimationId == d.anim_id
+                                and (tr.Speed or 1) > 0.05 then
+                                keep = true
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+            if not keep then
+                G.demands[k] = nil
+                _anim_pruned = true
+            end
+        end
+    end
+    if _anim_pruned and next(G.demands) == nil then G.hold_until = 0 end
 
     local blocking = guard_poll()
     if blocking and not G.was_blocking then
@@ -2818,26 +2849,39 @@ local function _our_attack_playing()
     return false
 end
 
--- Press M1 at first_delay, then re-press every ~85ms until our attack animation
--- starts or AttackConfirmed arrives.
-local function _counter_swing(first_delay, attacker_char)
+-- Press M1 at first_delay, then retry until our attack animation starts or
+-- AttackConfirmed arrives. Smart mode gates every press through the decision engine.
+local function _counter_swing(first_delay, attacker_char, attacker_name, attacker_is_npc)
     local fire_id = _counter_fire_time
+    local attempt_noted = false
     local function elapsed_ms() return (tick() - _counter_fire_time) * 1000 end
     local function still_valid()
         if not C.auto_counter then _ctrace("  STOP auto_counter disabled"); return false end
         if _counter_fire_time <= 0 then _ctrace("  STOP window expired"); return false end
         if _counter_fire_time ~= fire_id then _ctrace("  STOP superseded by new deflect"); return false end
+        if C.smart_counter and S._smart_counter_gate then
+            local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
+            if not okg then
+                _ctrace("  SMART ABORT: " .. tostring(whyg))
+                _counter_log("[vny-dev] SMART ABORT (" .. tostring(whyg) .. ")")
+                return false
+            end
+        end
         return true
     end
     local function face_attacker(mc)
         local ah = attacker_char and attacker_char.Parent and hrp(attacker_char)
         local mh = hrp(mc)
-        if ah and mh then pcall(function() smooth_face(mh, ah) end) end
+        if ah and mh then pcall(function() snap_face(mh, ah) end) end
     end
     local function do_press(tag)
         local mc = LP.Character
         if not mc or not alive(mc) then _ctrace("  STOP no char/dead at press"); return false end
         if _our_attack_playing() then _ctrace("  STOP attack anim already playing"); return false end
+        if not attempt_noted and S._smart_note_attempt then
+            attempt_noted = true
+            S._smart_note_attempt(attacker_name)
+        end
         face_attacker(mc)
         local ok = _press_m1()
         _counter_last_press_at = tick()
@@ -2855,8 +2899,8 @@ local function _counter_swing(first_delay, attacker_char)
         local press_at = _counter_last_press_at
         task.spawn(function()
             local retries = 0
-            while retries < 6 do
-                task.wait(0.095)
+            while retries < 5 do
+                task.wait(0.13)
                 if not still_valid() then return end
                 if tick() - press_at > 0.75 then
                     _ctrace(fmt("  STOP retry window elapsed (t=%.0fms)", elapsed_ms()))
@@ -2873,15 +2917,30 @@ local function _counter_swing(first_delay, attacker_char)
                         (tick() - press_at) * 1000, elapsed_ms()))
                     return
                 end
+                local fresh_rej = (_counter_last_reject_at >= press_at - 0.02) and _counter_last_reject or ""
+                if fresh_rej == "STUNNED" or fresh_rej == "GUARD_BROKEN" or fresh_rej == "DODGING"
+                    or fresh_rej == "WEAPON_SHEATHED" or fresh_rej == "COMMITTED"
+                    or fresh_rej == "ALREADY_ATTACKING" then
+                    _ctrace("  STOP hard reject: " .. tostring(fresh_rej))
+                    return
+                end
                 local mc = LP.Character
                 if not mc or not alive(mc) then _ctrace("  STOP dead during retries"); return end
                 retries += 1
+                if C.smart_counter and S._smart_counter_gate then
+                    local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
+                    if not okg then
+                        _ctrace("  SMART ABORT before retry: " .. tostring(whyg))
+                        _counter_log("[vny-dev] SMART ABORT before retry (" .. tostring(whyg) .. ")")
+                        return
+                    end
+                end
                 face_attacker(mc)
                 _press_m1()
                 _counter_last_press_at = tick()
                 press_at = _counter_last_press_at
-                local fresh_rej = (_counter_last_reject_at > press_at - 0.5) and _counter_last_reject or "-"
-                _ctrace(fmt("  RETRY #%d t=%.0fms last_reject=%s", retries, elapsed_ms(), tostring(fresh_rej)))
+                local fresh_rej2 = (_counter_last_reject_at > press_at - 0.5) and _counter_last_reject or "-"
+                _ctrace(fmt("  RETRY #%d t=%.0fms last_reject=%s", retries, elapsed_ms(), tostring(fresh_rej2)))
                 _counter_log(fmt("[vny-dev] COUNTER retry #%d t=%.0fms", retries, elapsed_ms()))
             end
             _ctrace("  STOP retries exhausted")
@@ -2911,6 +2970,10 @@ do
         if deflected_back and deflected_back:IsA("RemoteEvent") then
             deflected_back.OnClientEvent:Connect(function(...)
                 local t = tick()
+                local parrier = select(1, ...)
+                if type(parrier) == "string" and S._smart_note_parried then
+                    S._smart_note_parried(parrier)
+                end
                 if _counter_fire_time <= 0 then return end
                 if t - _counter_fire_time > 2.0 then _counter_fire_time = 0; return end
                 local back = C.smart_counter and SMART_BACKOFF_TIME or C.counter_backoff
@@ -3111,6 +3174,20 @@ do
                 end
             end
 
+            -- smart mode: evaluate every possibility before committing the counter
+            -- (range, facing, attacker state, lock time vs our contact time, incoming
+            -- threats, exhaustion worst case, recent parry history).
+            local smart_plan = nil
+            if C.smart_counter and S._smart_plan then
+                smart_plan = S._smart_plan(attacker_name, attacker_char, attacker_is_npc, my_char, now)
+                if not smart_plan.ok then
+                    _counter_stats.skipped_risk = (_counter_stats.skipped_risk or 0) + 1
+                    _ctrace("  SMARTPLAN SKIP: " .. tostring(smart_plan.reason))
+                    _counter_log("[vny-dev] SMART PLAN SKIP (" .. tostring(smart_plan.reason) .. ") vs " .. tostring(attacker_name))
+                    return
+                end
+            end
+
             -- attack-ready time = max(DEFLECT_ENDLAG deadline, block release + UNBLOCK_ENDLAG_ATTACK)
             local deflect_ready = 0
             if server_delta and server_delta > -0.25 and server_delta < 1.0 then
@@ -3145,7 +3222,7 @@ do
             _counter_log(fmt("[vny-dev] COUNTER GO: d=%.0fms exh=%d%% npc=%s vs %s",
                 delay * 1000, S.my_exhaustion, tostring(attacker_is_npc), tostring(attacker_name)))
 
-            _counter_swing(delay, attacker_char)
+            _counter_swing(delay, attacker_char, attacker_name, attacker_is_npc)
         end)
 
         -- noisy all-remote post-parry debug logging: only with debug enabled
@@ -3532,6 +3609,269 @@ end
 
 -- key cache: avoids string concat per track per frame (ek.."|"..id → cached string)
 local _key_cache = {}
+------------ smart counter decision engine v2 (full-possibility check) ------------
+do
+    local CLASH_IDS = {
+        ["rbxassetid://117231732378688"] = true, -- Katana Clash
+        ["rbxassetid://99921111568749"] = true,  -- Naginata Clash
+        ["rbxassetid://120290689231168"] = true, -- Pistol Clash
+    }
+    local STUN_IDS = {
+        ["rbxassetid://102259327939475"] = true, -- GuardBreakStunCombat
+        ["rbxassetid://108161244568043"] = true, -- Naginata GuardBreakStunExhaustion
+        ["rbxassetid://132004916684201"] = true, -- Katana GuardBreakStunExhaustion
+        ["rbxassetid://92326148265035"] = true,  -- Naginata GuardBreakStunCombat
+        ["rbxassetid://121832169938358"] = true, -- Pistol GuardBreakStun
+    }
+    local BLOCK_IDS = {
+        ["rbxassetid://87085232234816"] = true,  -- Katana Block
+        ["rbxassetid://78914373953800"] = true,  -- Naginata Block
+        ["rbxassetid://88853390774918"] = true,  -- Pistol Block
+    }
+    local DODGE_IDS = {
+        ["rbxassetid://120920193141561"] = true, -- Naginata DodgeRight
+        ["rbxassetid://122190642580381"] = true, -- Naginata DodgeBack
+        ["rbxassetid://124922382801957"] = true, -- Katana DodgeBack
+        ["rbxassetid://126473800684261"] = true, -- Naginata DodgeLeft
+        ["rbxassetid://127984225077746"] = true, -- Katana DodgeLeft
+        ["rbxassetid://135685090911196"] = true, -- Naginata DodgeForward
+        ["rbxassetid://135716418208995"] = true, -- Katana SheathedRollForward
+        ["rbxassetid://135801963397777"] = true, -- Katana DodgeRight
+        ["rbxassetid://72269977485648"] = true,  -- Naginata SheathedRollForward
+        ["rbxassetid://90135887696057"] = true,  -- Katana DodgeForward
+        ["rbxassetid://104703493680529"] = true, -- Pistol DodgeForward
+        ["rbxassetid://123592940038517"] = true, -- Pistol DodgeBack
+        ["rbxassetid://86963674351448"] = true,  -- Pistol DodgeLeft
+        ["rbxassetid://92927020871867"] = true,  -- Pistol DodgeRight
+        ["rbxassetid://82938946703192"] = true,  -- Pistol SheathedRollForward
+    }
+    local SMART_HIT_TIME = { Katana = 0.55, Naginata = 0.517, Pistol = 0.50 }
+    local SMART_SWING_COST = 2      -- CombatConfig.SWING_EXHAUSTION_BASE
+    local SMART_ACTION_LATENCY = 0.10 -- press -> attack animation starts (measured ~100ms)
+    S._counter_hist = S._counter_hist or {}
+    S._counter_busy = S._counter_busy or {}
+
+    local function sc_tracks(ch)
+        local a = get_anim and get_anim(ch)
+        if not a then return nil end
+        local ok, trs = pcall(a.GetPlayingAnimationTracks, a)
+        if ok and type(trs) == "table" then return trs end
+        return nil
+    end
+
+    local function sc_remaining(tr)
+        if not tr then return 0 end
+        local ok1, len = pcall(function() return tr.Length end)
+        local ok2, tp = pcall(function() return tr.TimePosition end)
+        local ok3, spd = pcall(function() return tr.Speed end)
+        if not ok1 or not ok2 then return 0 end
+        len = tonumber(len) or 0
+        tp = tonumber(tp) or 0
+        local sp = (ok3 and type(spd) == "number" and spd > 0.1) and spd or 1
+        local rem = (len - tp) / sp
+        if rem < 0 then rem = 0 end
+        return rem
+    end
+
+    local function sc_analyze(ch, now, want_threats)
+        local out = { busy_until = 0, blocking = false, dodging = false, threat_in = nil, fresh_attack = false, attack_in = nil }
+        local trs = sc_tracks(ch)
+        if not trs then return out end
+        for _, tr in ipairs(trs) do
+            local id = tr.Animation and tr.Animation.AnimationId
+            if id and id ~= "" then
+                if CLASH_IDS[id] then
+                    local rem = sc_remaining(tr)
+                    if rem > 0.02 then
+                        local bu = now + rem + 0.03
+                        if bu > out.busy_until then out.busy_until = bu end
+                    end
+                elseif STUN_IDS[id] then
+                    local rem = math.max(sc_remaining(tr), 0.40)
+                    local bu = now + rem + 0.03
+                    if bu > out.busy_until then out.busy_until = bu end
+                elseif BLOCK_IDS[id] then
+                    out.blocking = true
+                elseif DODGE_IDS[id] then
+                    if sc_remaining(tr) > 0.03 then out.dodging = true end
+                else
+                    local atk = ATTACKS[id]
+                    if atk then
+                        local ok1, tp = pcall(function() return tr.TimePosition end)
+                        local ok2, spd = pcall(function() return tr.Speed end)
+                        tp = tonumber(tp) or 0
+                        local sp = (ok2 and type(spd) == "number" and spd > 0.05) and spd or 1
+                        local nh = atk.hit
+                        if atk.hit2 and tp >= (atk.hit - 0.02) then nh = atk.hit2 end
+                        local rem = (nh - tp) / sp
+                        if want_threats and rem >= -0.03 and rem <= 0.9 then
+                            if not out.threat_in or rem < out.threat_in then out.threat_in = rem end
+                        end
+                        if tp < 0.18 and rem > 0.02 then
+                            out.fresh_attack = true
+                            if not out.attack_in or rem < out.attack_in then out.attack_in = rem end
+                        end
+                    end
+                end
+            end
+        end
+        return out
+    end
+
+    local function sc_resolve(name, ch)
+        if ch and ch.Parent then return ch end
+        if type(name) ~= "string" then return nil end
+        local horde = workspace:FindFirstChild("HordeZombies")
+        local found = horde and horde:FindFirstChild(name)
+        if found then return found end
+        return workspace:FindFirstChild(name)
+    end
+
+    local function sc_list(name, ch)
+        if ch and ch.Parent then return ch end
+        if type(name) ~= "string" then return nil end
+        local plr = Players:FindFirstChild(name)
+        if plr and plr.Character then return plr.Character end
+        return nil
+    end
+
+    local function sc_other_threat(attacker_name, my_char, now, window_s)
+        local me = hrp(my_char)
+        if not me then return nil end
+        for _, ent in ipairs(S.combat_ents or {}) do
+            local ch = ent.char
+            if ch and ch ~= my_char and ch.Name ~= attacker_name and should_react(ch) then
+                local er = hrp(ch)
+                if er and (er.Position - me.Position).Magnitude <= 15 then
+                    local st = sc_analyze(ch, now, true)
+                    if st.threat_in and st.threat_in <= window_s then
+                        return st.threat_in, ch
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function sc_hit_time(weapon, dist)
+        if weapon == "Pistol" then
+            return (SMART_HIT_TIME[weapon] or 0.5) + (dist or 0) / PISTOL_PROJ_SPEED
+        end
+        return SMART_HIT_TIME[weapon] or 0.55
+    end
+
+    local function sc_hist(name)
+        local h = S._counter_hist[name]
+        if not h then
+            h = { attempts = 0, parried = 0, last_parry = 0, last = 0 }
+            S._counter_hist[name] = h
+        end
+        return h
+    end
+
+    local function sc_check(attacker_name, attacker_char, attacker_is_npc, my_char, now, stage)
+        if not my_char or not alive(my_char) then return false, "no_char" end
+        local my_root = hrp(my_char)
+        if not my_root then return false, "no_root" end
+        if not is_weapon_drawn(my_char) then return false, "sheathed" end
+        local my_weapon = get_weapon_name(my_char)
+        if not my_weapon or my_weapon == "?" then my_weapon = S.my_weapon end
+        if not my_weapon or my_weapon == "?" then return false, "no_weapon" end
+        local ch = sc_list(attacker_name, attacker_char) or sc_resolve(attacker_name, attacker_char)
+        if not ch or not ch.Parent then return false, "no_attacker" end
+        local ah = ch:FindFirstChildOfClass("Humanoid")
+        if not ah or ah.Health <= 0 then return false, "attacker_dead" end
+        local ar = hrp(ch)
+        if not ar then return false, "no_attacker_root" end
+        local dist = (ar.Position - my_root.Position).Magnitude
+        local reach = WEAPON_RANGE[my_weapon] or 9
+        if my_weapon == "Pistol" then reach = math.min(reach, 20) end
+        if dist > reach - 0.2 then return false, "out_of_range" end
+        if not C.face_enemy then
+            local look = my_root.CFrame.LookVector
+            local dx, dz = ar.Position.X - my_root.Position.X, ar.Position.Z - my_root.Position.Z
+            local d = math.sqrt(dx * dx + dz * dz)
+            local dot = d > 0.01 and ((look.X * dx + look.Z * dz) / d) or 0
+            if dot < 0.45 then return false, "not_facing" end
+        end
+        local ast = sc_analyze(ch, now, false)
+        if ast.blocking then return false, "attacker_blocking" end
+        if ast.dodging then return false, "attacker_dodging" end
+        if ast.fresh_attack and ast.attack_in and ast.attack_in < 0.70 then
+            return false, "attacker_attacking"
+        end
+        local hit_t = sc_hit_time(my_weapon, dist)
+        local contact_in = hit_t + SMART_ACTION_LATENCY + 0.02
+        local vulnerable_s = hit_t + SMART_ACTION_LATENCY + 0.30
+        local due = sc_other_threat(attacker_name, my_char, now, vulnerable_s)
+        if due then return false, "incoming_threat" end
+        if guard_future_pending and guard_future_pending(now) then
+            return false, "pending_guard"
+        end
+        local bkey = attacker_name or "?"
+        local stored = S._counter_busy[bkey] or 0
+        if stage == "plan" then
+            -- minimum DEFLECTED_ANIMATION_LOCK_DURATION even before the reaction shows
+            S._counter_busy[bkey] = math.max(stored, ast.busy_until, now + 0.30)
+        elseif ast.busy_until > stored then
+            S._counter_busy[bkey] = ast.busy_until
+        end
+        local busy_until = math.max(S._counter_busy[bkey] or 0, ast.busy_until)
+        local contact_at = now + contact_in
+        local free_gap = contact_at - busy_until
+        local safe_punish = free_gap <= 0.02
+        local exh = tonumber(S.my_exhaustion) or 0
+        local parry_cost = attacker_is_npc and 0 or (WEAPON_EXH_ON_PARRY[my_weapon] or 22)
+        if exh + SMART_SWING_COST >= 97 then return false, "self_exhaustion" end
+        if not safe_punish and not attacker_is_npc then
+            if free_gap > 0.45 then return false, "attacker_recovered" end
+            local h = sc_hist(attacker_name or "?")
+            if h.last > 0 and (now - h.last) > 15 then
+                h.attempts = 0; h.parried = 0
+            end
+            local recent_parry = h.last_parry > 0 and (now - h.last_parry) <= 10
+            local rate = h.attempts > 0 and (h.parried / h.attempts) or 0
+            if recent_parry and free_gap > 0.02 then return false, "recent_parry" end
+            if h.attempts >= 2 and rate >= 0.5 and free_gap > 0.0 then return false, "parry_history" end
+            if exh + SMART_SWING_COST + parry_cost >= 92 then return false, "parry_would_break" end
+            if free_gap > 0.38 and (exh + SMART_SWING_COST + parry_cost > 70) then
+                return false, "risky_window"
+            end
+        end
+        return true, nil, {
+            weapon = my_weapon, hit_time = hit_t, busy_until = busy_until,
+            free_gap = free_gap, safe = safe_punish, dist = dist,
+        }
+    end
+
+    S._smart_plan = function(attacker_name, attacker_char, attacker_is_npc, my_char, now)
+        local ok, why = sc_check(attacker_name, attacker_char, attacker_is_npc, my_char, now, "plan")
+        if not ok then return { ok = false, reason = why } end
+        return { ok = true, reason = nil }
+    end
+
+    S._smart_counter_gate = function(attacker_name, attacker_char, attacker_is_npc, fire_id)
+        if not C.smart_counter then return true end
+        if _counter_fire_time ~= fire_id then return false, "window_closed" end
+        return sc_check(attacker_name, attacker_char, attacker_is_npc, LP.Character, tick(), "gate")
+    end
+
+    S._smart_note_attempt = function(attacker_name)
+        if type(attacker_name) ~= "string" then return end
+        local h = sc_hist(attacker_name)
+        h.attempts += 1
+        h.last = tick()
+    end
+
+    S._smart_note_parried = function(attacker_name)
+        if type(attacker_name) ~= "string" then return end
+        local h = sc_hist(attacker_name)
+        h.parried += 1
+        h.last = tick()
+        h.last_parry = tick()
+    end
+end
+
 local function get_track_key(ek, id)
     local sub = _key_cache[ek]
     if not sub then sub = {}; _key_cache[ek] = sub end
@@ -3570,6 +3910,18 @@ local function combat_tick()
     end
 
     S.fn += 1
+    if S.fn % 30 == 0 then
+        pcall(function()
+            local stats = game:GetService("Stats")
+            local net = stats and stats:FindFirstChild("Network")
+            local ssi = net and net:FindFirstChild("ServerStatsItem")
+            local pi = ssi and ssi:FindFirstChild("Data Ping")
+            local ms = pi and pi:GetValue()
+            if type(ms) == "number" and ms == ms and ms > 0 and ms < 1000 then
+                S._ping_s = math.clamp(ms / 1000, 0, 0.5)
+            end
+        end)
+    end
     refresh_combat()
     detect_arena_gui()  -- always runs regardless of parry/dodge state
 
@@ -3799,7 +4151,7 @@ local function combat_tick()
                                 local ndot = facing_dot(er, mp)
                                 ninf.max_dot = math.max(ninf.max_dot or -1, ndot)
                                 local hit_tp = ZOMBIE_KNOWN_HIT_TP[id] or _npc_hit_tp[ninf.anim_key] or _npc_marker_tp[ninf.anim_key]
-                                local lead_real = math.min(PARRY_LEAD + approach_boost, PARRY_LEAD_MAX)
+                                local lead_real = math.min(PARRY_LEAD + (S._ping_s or 0) + approach_boost, PARRY_LEAD_MAX)
                                 if hit_tp then
                                     -- learned timing (hitStart marker / confirmed hit): one precise block before impact
                                     local ntrig = math.max(0.02, hit_tp - lead_real * nspd)
@@ -3818,7 +4170,7 @@ local function combat_tick()
                                         S.last_p = now
                                         S.parries += 1
                                         local wstart = now + math.max(0, (hit_tp - ntp) / math.max(nspd, 0.05))
-                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc", { npc = true, zombie = _is_zombie })
+                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc", { npc = true, zombie = _is_zombie, char = ent.char, anim_id = id })
                                         dbg(fmt("NPC-PARRY #%d %s%s len=%.2f @%.0f/%.0fms d=%.0f dot=%.2f trig=%.0fms",
                                             S.parries, ent.char.Name, _is_zombie and " [Z]" or "", nlen,
                                             ntp * 1000, nlen * 1000, ent_dist, ninf.max_dot, ntrig * 1000))
@@ -3914,7 +4266,7 @@ local function combat_tick()
             local trap_boost = 0
             if closing_speed > 10 then trap_boost = 0.025
             elseif closing_speed > 5 then trap_boost = 0.012 end
-            local lead_real = math.min(PARRY_LEAD + trap_boost, PARRY_LEAD_MAX)
+            local lead_real = math.min(PARRY_LEAD + (S._ping_s or 0) + trap_boost, PARRY_LEAD_MAX)
             local lead_anim = ((C.parry_on and lead_real) or DODGE_LEAD) * spd
             local trigger = target_hit - lead_anim
             if trigger < 0.02 then trigger = 0.02 end
@@ -3984,7 +4336,7 @@ local function combat_tick()
                 guard_demand(phase_key, win_start_real - lead_real, win_start_real, win_end_real,
                     fmt("%s.%s.p%d", atk.weapon, atk.name, phase),
                     { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
-                      weapon = atk.weapon, block_only = false, force_fresh = (phase == 2) })
+                      weapon = atk.weapon, anim_id = id, block_only = false, force_fresh = (phase == 2) })
                 S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
                 S.last_p = now
                 S.parries += 1
@@ -4001,7 +4353,7 @@ local function combat_tick()
                         w2_start - lead_real, w2_start, w2_end,
                         fmt("%s.%s.p2", atk.weapon, atk.name),
                         { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
-                          weapon = atk.weapon, force_fresh = true })
+                          weapon = atk.weapon, anim_id = id, force_fresh = true })
                     info.phase = 2
                 else
                     info.reacted = true
@@ -5821,7 +6173,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.37 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.38 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7194,7 +7546,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.37 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.38 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7673,4 +8025,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.37 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.38 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
