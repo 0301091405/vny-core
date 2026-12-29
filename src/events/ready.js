@@ -22,7 +22,6 @@ import { autoSetup } from '../verify/index.js';
 import { startVerifyWorker } from '../verify/worker.js';
 import { startStickyMessages } from '../sticky/index.js';
 import { trackInterval } from '../utils/intervals.js';
-import { publishClaimPanel } from '../claims/index.js';
 import { leaveForeignServers } from '../utils/servers.js';
 
 export async function registerCommands(client) {
@@ -88,7 +87,7 @@ export function bindReady(client) {
             trackInterval(setInterval(setUp, 5 * 60 * 1000));
         }
 
-        await publishClaimPanel(client).catch((err) => console.error('[!] Claim panel:', err.message));
+        // Claim panel is manual-only: never repost it on boot/reconnect.
         await refreshOpenTicketControls(client).catch((err) => console.error('[!] Ticket refresh:', err.message));
         await refreshStatusBoard(client).catch((err) => console.error('[!] Status board refresh:', err.message));
     });
