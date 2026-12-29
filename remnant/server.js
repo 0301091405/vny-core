@@ -904,17 +904,26 @@ for i=1,${v.mt}.min(#${v.res},8192)do
 local _rot=${v.bi}.bor(${v.bi}.lshift(_h,7),${v.bi}.rshift(_h,25))
 _h=${v.bi}.bxor(${v.bi}.bxor(_rot,${v.st}.byte(${v.res},i)),${v.hmk}[((i-1)%_kl)+1])
 end
-if _h~=${v.etag} then ${v.die}()return end
+if _h~=${v.etag} then
+${v.die}()
+return "integrity h="..tostring(_h).." e="..tostring(${v.etag}).." n="..#${v.res}.." head="..${v.st}.gsub(${v.st}.sub(${v.res},1,12),"[^%w%p ]","?")
+end
 end
 ${v.hmk}=nil
 
-local ${v.fn},_err=${v.ls}(${v.res})
+local ${v.fn},_lerr=${v.ls}(${v.res})
+if not ${v.fn} then
+local _hd=${v.st}.gsub(${v.st}.sub(${v.res},1,12),"[^%w%p ]","?")
 ${v.res}=nil
-if not ${v.fn} then ${v.die}()return end
+${v.die}()
+return "compile:"..tostring(_lerr).." head=".._hd
+end
+${v.res}=nil
 ${v.wd}=${v.fn}
 
 end)
 if not ${v.chk} then return "env:"..tostring(_werr) end
+if type(_werr)=="string" then return _werr end
 if not ${v.wd} then return "load_failed" end
 local _rok,_rerr=pcall(${v.wd})
 if not _rok then return "run:"..tostring(_rerr) end
