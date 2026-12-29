@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.31
-    v5.31: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
+    VNY // REMNANT v5.32
+    v5.32: pit fixes (authoritative PitRotation mode/phase, multi-opponent auto-parry, Pit HUD)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1299,45 +1299,67 @@ pcall(function()
     local pu = cr:FindFirstChild("PartyUpdated")
     local pd = cr:FindFirstChild("PartyDisbanded")
     local rps = cr:FindFirstChild("RequestPartySync")
-    if pu then
-        pu.OnClientEvent:Connect(function(data)
-            S.party_members = {}
-            if type(data) == "table" then
-                -- data is party table: data.Members is array of UserIds, or data itself is member list
-                local members = data.Members or data
-                if type(members) == "table" then
-                    for _, uid in ipairs(members) do
-                        if type(uid) == "number" then
-                            S.party_members[uid] = true
-                        end
-                    end
+
+    local function read_party_members(data)
+        -- Accepts {Members={userIds...}}, {members=...}, plain array, or array of member tables
+        local members = nil
+        if type(data) == "table" then
+            members = data.Members or data.members or data.PartyMembers or data.players
+            if type(members) ~= "table" then members = data end
+        end
+        local set = {}
+        if type(members) == "table" then
+            for _, v in pairs(members) do
+                local id = nil
+                if type(v) == "number" then
+                    id = v
+                elseif type(v) == "string" then
+                    id = tonumber(v)
+                elseif type(v) == "table" then
+                    id = v.UserId or v.userId or v.UserID or v.Id or v.id or v.User or v.user
                 end
-                local n = 0; for _ in pairs(S.party_members) do n += 1 end
-                dbg(fmt("party: updated, %d members", n))
+                if type(id) == "number" then set[id] = true end
             end
+        end
+        if type(data) == "table" and next(set) == nil then
+            local leader = data.LeaderUserId or data.leaderUserId or data.Leader
+            if type(leader) == "number" then set[leader] = true end
+        end
+        return set
+    end
+
+    local function apply_party_snapshot(data)
+        S.party_members = read_party_members(data)
+        party_cache = {}
+        if C.debug then
+            local n = 0
+            for _ in pairs(S.party_members) do n = n + 1 end
+            dbg(fmt("party: synced %d members", n))
+        end
+    end
+
+    if pu and pu:IsA("RemoteEvent") then
+        pu.OnClientEvent:Connect(function(data)
+            apply_party_snapshot(data)
         end)
     end
-    if pd then
+    if pd and pd:IsA("RemoteEvent") then
         pd.OnClientEvent:Connect(function()
-            S.party_members = {}
-            dbg("party: disbanded")
+            apply_party_snapshot(nil)
+            if C.debug then dbg("party: disbanded") end
         end)
     end
-    -- request initial sync
-    if rps then
-        task.spawn(function()
+    if rps and rps:IsA("RemoteFunction") then
+        local function sync_now()
             local ok, data = pcall(function() return rps:InvokeServer() end)
-            if ok and type(data) == "table" then
-                local members = data.Members or data
-                if type(members) == "table" then
-                    for _, uid in ipairs(members) do
-                        if type(uid) == "number" then
-                            S.party_members[uid] = true
-                        end
-                    end
-                end
-                local n = 0; for _ in pairs(S.party_members) do n += 1 end
-                dbg(fmt("party: synced %d members from server", n))
+            if ok then apply_party_snapshot(data) end
+        end
+        task.spawn(sync_now)
+        -- fallback poll: push event can be missed on join / respawn / custom servers
+        task.spawn(function()
+            while S.running do
+                task.wait(5.0)
+                sync_now()
             end
         end)
     end
@@ -1345,32 +1367,18 @@ end)
 
 local function is_party_member(char)
     if not C.skip_party then return false end
+    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
     local now = tick()
     local cached = party_cache[char]
     if cached and (now - cached.t) < PARTY_CACHE_TTL then return cached.v end
     local p = Players:GetPlayerFromCharacter(char)
     if not p then party_cache[char] = { v = false, t = now }; return false end
     local result = false
-    -- 1) live party tracking from PartyUpdated remote
     if S.party_members[p.UserId] then
         result = true
     end
-    -- 2) roblox Team check (fallback)
     if not result and LP.Team and p.Team and LP.Team == p.Team and LP.Team.Name ~= "Neutral" then
         result = true
-    end
-    -- 3) pit team mode: check FragmentHighlight outline color on teammate
-    -- (also when in_arena is true without PitHud, e.g. custom/private server)
-    if not result and (S.in_arena_building or S.in_arena) then
-        pcall(function()
-            local hl = char:FindFirstChild("FragmentHighlight")
-            if hl and hl:IsA("Highlight") and hl.OutlineTransparency < 0.5 then
-                local c = hl.OutlineColor
-                if c.R > 0.8 and c.G > 0.8 and c.B > 0.8 then
-                    result = true
-                end
-            end
-        end)
     end
     party_cache[char] = { v = result, t = now }
     return result
@@ -1398,6 +1406,7 @@ end
 
 local function is_clan_member(char)
     if not C.skip_clan then return false end
+    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
     local now = tick()
     local cached = clan_cache[char]
     if cached and (now - cached.t) < CLAN_CACHE_TTL then return cached.v end
@@ -1423,6 +1432,7 @@ local wl_cache = {} -- [char] = {v=bool, t=tick}
 local WL_CACHE_TTL = 3.0
 local function is_whitelisted(char)
     if not char or #C.whitelist == 0 then return false end
+    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
     local now = tick()
     local cached = wl_cache[char]
     if cached and (now - cached.t) < WL_CACHE_TTL then return cached.v end
@@ -1477,14 +1487,14 @@ local function refresh_combat()
 
     for _, p in ipairs(plrs) do
         if p ~= LP and p.Character then
-            if not is_party_member(p.Character) then
-                local r = hrp(p.Character)
-                if r and mag(mp, r.Position) <= range then
-                    local ok, h = alive(p.Character)
-                    if ok then
-                        local a = get_anim(p.Character)
-                        if a then list[#list+1] = { char = p.Character, anim = a, key = tostring(p.Character) } end
-                    end
+            -- Keep party/clan/whitelist players in the entity list: ESP shows them
+            -- as allies outside Pit, and Pit treats them as opponents.
+            local r = hrp(p.Character)
+            if r and mag(mp, r.Position) <= range then
+                local ok, h = alive(p.Character)
+                if ok then
+                    local a = get_anim(p.Character)
+                    if a then list[#list+1] = { char = p.Character, anim = a, key = tostring(p.Character) } end
                 end
             end
         end
@@ -2778,21 +2788,11 @@ end)
 
 ------------ combat engine (arena-aware, multi-threat) ------------
 local function should_react(char)
-    -- PIT: never filter by arena_opp / arena_fighters. Private servers and
-    -- multi-fighter modes (Crew/Team/Doubles/LMS/King) have several enemies and
-    -- a stale/spectating detection must never disable auto-parry.
-    if is_party_member(char) then
+    -- Outside Pit: honor skip_party / skip_clan toggles + whitelist.
+    -- During an active Pit fight: they are all opponents and always guardable.
+    if is_party_member(char) or is_clan_member(char) or is_whitelisted(char) then
         return false
     end
-    -- CLAN: skip clan/crew members if enabled
-    if is_clan_member(char) then
-        return false
-    end
-    -- WHITELIST: skip whitelisted players
-    if is_whitelisted(char) then
-        return false
-    end
-    -- STREET: react to everyone (threat gate handles filtering)
     return true
 end
 
@@ -3665,7 +3665,8 @@ local function update_esp()
             if not data then data = make_char_esp(info.char); if data then data.kind = info.kind; S.esp_data[key] = data end end
             if data then
                 local is_ally = is_party_member(info.char) or is_clan_member(info.char) or is_whitelisted(info.char)
-                local is_arena_opp = S.in_arena and info.char == S.arena_opp
+                local is_arena_opp = S.in_arena and info.char ~= LP.Character
+                local is_nearest_opp = S.in_arena and info.char == S.arena_opp
                 local color
                 if is_arena_opp then
                     color = T.neg
@@ -3681,7 +3682,7 @@ local function update_esp()
 
                 local nl = data.bb:FindFirstChild("N")
                 if nl then
-                    local prefix = is_arena_opp and "[1v1] " or ""
+                    local prefix = is_nearest_opp and "[1v1] " or ""
                     nl.Text = prefix .. (info.kind == "player" and (info.dname or info.char.Name) or info.char.Name:sub(1,16))
                 end
 
@@ -5063,7 +5064,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.31 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.32 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6432,7 +6433,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.31 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.32 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -6904,4 +6905,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.31 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.32 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
