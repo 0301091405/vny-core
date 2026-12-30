@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.40
-    v5.40: v7322 late-feint support + parry hardening (press confirm/retry, safe retain taps, held guard on feint)
+    VNY // REMNANT v5.41
+    v5.41: parry is reach-based - no body-facing veto, spinning / off-facing swings and tip-contact hits are guarded
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -15,6 +15,7 @@
 ]]
 
 ------------ public build: ZERO console output, config-only disk persistence ------------
+local _VNY_SESSION = nil
 local warn = function() end
 local _real_warn = warn
 local print = function() end
@@ -31,6 +32,9 @@ do
         pcall(function() prev = rawget(env, "_vny_remnant_unhook") end)
         if type(prev) == "function" then pcall(prev) end
         pcall(function() rawset(env, "_vny_remnant_unhook", nil) end)
+        local sess = tostring(math.random(100000, 999999)) .. "-" .. tostring(math.floor((os.clock and os.clock() or 0) * 1000000))
+        _VNY_SESSION = sess
+        pcall(function() rawset(env, "_vny_remnant_session", sess) end)
     end
 end
 
@@ -145,7 +149,6 @@ local REBLOCK_DELAY    = 0.045  -- delay after BlockImpact before the reblock ta
 local DEFLECT_ENDLAG_FALLBACK = 0.111
 local FACE_SNAP_WINDOW = 0.60   -- snap face (no lerp) when an attack lands within this time
 local GUARD_HOSTILE_R  = 7      -- hold guard while a hostile is this close
-local FEINT_COMMIT_LEAD = 0.18  -- v7322 CombatConfig.FEINT_COMMIT_LEAD: late feint stays legal until 0.18s before contact
 -- GHOST_FADE removed (game no longer has ghosts)
 
 ------------ config defaults ------------
@@ -607,6 +610,7 @@ local S = {
     combo_state       = {},      -- char_name -> { weapon, last_atk, time, next_pred }
     my_combo_next     = 1,       -- our next M1 combo index (1..4) from AttackConfirmed a3
     last_parry_atk    = {},      -- char_name -> { weapon, name } of the swing we actually parried
+    feint_commit_lead = 0.18,    -- v7322 CombatConfig.FEINT_COMMIT_LEAD: late feint stays legal until 0.18s before contact
     my_weapon         = "?",     -- our detected weapon from animations
     -- (ghost tracking removed — game no longer has ghosts)
     -- approach velocity tracking per character
@@ -624,6 +628,21 @@ local S = {
     last_resurgence_end = nil,      -- tick() when last event ended
     server_kills = 0,               -- kills counted since we joined (via PlayerKilled event)
 }
+-- instance/token guard: if another REMNANT execution replaced us (singleton unhook failed
+-- or getgenv differs), this instance must stop sending any input immediately.
+S._env = nil
+pcall(function() if type(getgenv) == "function" then S._env = getgenv() end end)
+if S._env == nil then S._env = _G end
+S.is_active = function()
+    if not S.running then return false end
+    local env = S._env
+    if env ~= nil and _VNY_SESSION ~= nil then
+        local cur = nil
+        pcall(function() cur = rawget(env, "_vny_remnant_session") end)
+        return cur == _VNY_SESSION
+    end
+    return true
+end
 
 ------------ utils ------------
 local tick = tick
@@ -994,40 +1013,35 @@ end
 -- uses max_dot (peak facing during wind-up) to handle spinners
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
-local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit, closing_speed, max_dot, is_dash, ranged, cur_dot)
-    -- ranged (pistol): projectile can hit from far, need a real aim at us
+local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit, closing_speed, max_dot, is_dash, ranged, cur_dot, atk_name, phase)
+    -- ranged (pistol): projectile can reach from far; aim is handled by the pistol hooks.
+    -- Body facing is never a veto: players can shoot while strafing / looking elsewhere.
     if ranged then
-        if dist > 22 then return false end
-        if (cur_dot or max_dot or 0) < 0.35 then return false end
-        return true
+        return dist <= 24
     end
 
-    local reach = WEAPON_RANGE[weapon] or 10
+    -- Attack-specific reach from WeaponData.ComboRange (+~1 stud for body/hitbox margin).
+    -- Body facing (HRP.LookVector) is NOT used: a spinning / looking-away swing still
+    -- connects with its weapon hitbox, so reach is the only physical gate for parry.
+    local reach
+    if weapon == "Katana" then
+        if atk_name == "C4" or atk_name == "DF" then reach = 10.0      -- primary 9
+        elseif atk_name == "DB" then reach = 12.0                     -- primary 11
+        else reach = 9.0 end                                          -- primary 8
+    elseif weapon == "Naginata" then
+        if phase == 1 and (atk_name == "C2" or atk_name == "C4" or atk_name == "DF") then
+            reach = 8.5                                               -- shaft secondary 7
+        elseif atk_name == "DB" then reach = 15.0                     -- primary 14
+        else reach = 13.0 end                                         -- primary 12
+    else
+        reach = (WEAPON_RANGE[weapon] or 10) + 1.0
+    end
 
-    -- predicted distance at hit time
+    -- predicted distance at hit time (closing speed + lunge); no facing term
     local close = (closing_speed > 0) and math.min(closing_speed * time_to_hit, 8) or 0
     local lunge = is_dash and 3 or 0.5
     local predicted = dist - close - lunge
-
-    -- beyond reach: attack physically cannot connect
-    if predicted > reach then return false end
-
-    -- facing gate: a swing passes us / someone else swings nearby -> no guard.
-    -- dot_now = attacker facing us right now, peak = max facing during windup (spins)
-    local dot_now = cur_dot or 0
-    local peak = max_dot or 0
-    local strict = C.threat_strict
-    local body_reach = reach * (strict and 0.55 or 0.62)
-    local is_nagi = (weapon == "Naginata")
-    if predicted <= body_reach then
-        -- Naginata sweeps a huge arc: a late body turn must not drop the guard
-        if is_nagi then return dot_now >= -0.15 or peak >= 0.30 end
-        -- point-blank: accept current facing or a hard face-through from a spin
-        return dot_now >= (strict and 0.25 or 0.05) or peak >= (strict and 0.70 or 0.55)
-    end
-    -- outer reach: swing must be aimed at us now or have peaked straight at us
-    if is_nagi then return dot_now >= 0.08 or peak >= 0.38 end
-    return dot_now >= (strict and 0.45 or 0.35) or peak >= (strict and 0.82 or 0.68)
+    return predicted <= reach
 end
 
 -- approach velocity: track if enemy is closing on us
@@ -1307,7 +1321,8 @@ G = {
     bi_at = 0, bi_release = 0, bi_block_until = 0,
     reblock_release_at = 0, reblock_press_at = 0,
     session_edge = 0,             -- client StopBlocking release edge (StartBlocking time + 0.18; RetainGuard does not move it)
-    refresh_at = 0,               -- latest safe release time for the single RetainGuard refresh
+    refresh_at = 0,               -- earliest safe time for the single rolling RetainGuard refresh
+    refresh_used = false,         -- rolling refresh already consumed this guard session
     press_unconfirmed_since = 0,  -- synthetic press sent; cleared once the game reports blocking
     feint_hold_grace = 0.75,      -- v7322: hold an already-raised guard this long after a feint
     refresh_done_for = nil,
@@ -1371,35 +1386,10 @@ end
 
 -- true only if the swing is still aimed at us (or is a real spin / wide sweep)
 local function guard_aim_ok(d, now)
-    if not d or not d.char then return true, 0, 0 end
-    if d.npc then return true, 0, 0 end
-    local dot, spin = _guard_note_look(d.char, now)
-    d.last_dot = dot
-    d.last_spin = spin
-    -- HRP LookVector is NOT the weapon path. Katana swings are narrow, but
-    -- Naginata sweeps a huge arc and its shaft hits while the body is turned
-    -- sideways/away. Do not abort those: dot 0.08-0.12 is a normal Naginata hit.
-    local min_dot = (d.weapon == "Naginata") and -0.45 or -0.18
-    if dot >= min_dot then return true, dot, spin end
-    if spin >= 200 and (d.peak_dot or 0) >= 0.40 then return true, dot, spin end
-    -- Naginata: the windup already aimed at us (peak) but the long swing turns
-    -- the body sideways before the blade/shaft arrives. Never abort an aimed sweep.
-    if d.weapon == "Naginata" and (d.peak_dot or 0) >= 0.50 then return true, dot, spin end
-    if d.weapon == "Naginata" then
-        local er = d.char:FindFirstChild("HumanoidRootPart")
-        local me = LP.Character
-        local mr = me and me:FindFirstChild("HumanoidRootPart")
-        if er and mr then
-            local dx = mr.Position.X - er.Position.X
-            local dz = mr.Position.Z - er.Position.Z
-            -- close-range shaft hitbox can connect regardless of body facing
-            if math.sqrt(dx * dx + dz * dz) <= 9.5 then return true, dot, spin end
-        end
-    end
-    if d.block_only then
-        return dot >= -0.35 or spin >= 260, dot, spin
-    end
-    return false, dot, spin
+    -- v7322: body facing is never a parry veto. Spinning / looking-away attackers still
+    -- connect with their weapon hitbox; aim-loss aborts were dropping valid guards (and
+    -- triggering WHIFF end-lag). Reach is handled in should_parry_attack instead.
+    return true, 0, 0
 end
 
 local function guard_poll()
@@ -1410,6 +1400,7 @@ local function guard_poll()
 end
 
 local function guard_can_block()
+    if not S.is_active() then return false end
     if not WC then return true end
     local ok, v = pcall(function() return WC.CanBlock() end)
     return (not ok) or v == true
@@ -1452,6 +1443,7 @@ local function _raw_release(reason)
 end
 
 local function press_block(reason)
+    if not C.parry_on or S.pvp_safe or not S.is_active() then return end
     if G.down then return end
     local was_blocking = false
     if WC then pcall(function() was_blocking = WC.IsBlocking() == true end) end
@@ -1479,7 +1471,8 @@ local function press_block(reason)
         -- StopBlocking defers the real release only until the StartBlocking window edge;
         -- RetainGuard refreshes open a new server window but never move this edge.
         G.session_edge = G.down_at + DEFLECT_WINDOW - 0.002
-        G.refresh_at = G.session_edge - REBLOCK_GAP - 0.007
+        G.refresh_at = G.session_edge - REBLOCK_GAP - 0.050
+        G.refresh_used = false
     end
     G.press_unconfirmed_since = G.down_at
     G.last_press_reason = reason or ""
@@ -1494,6 +1487,7 @@ function force_release_block()
     G.hold_until = 0
     G.session_edge = 0
     G.refresh_at = 0
+    G.refresh_used = false
     G.press_unconfirmed_since = 0
     G.tap_key = nil
     for k in pairs(G.demands) do G.demands[k] = nil end
@@ -1508,7 +1502,7 @@ local function heartbeat_block_tick(_now) end
 -- register a hit-window demand: press_at = when a fresh raise should happen,
 -- win_start/win_end = contact window of the phase (local tick()).
 function guard_demand(key, press_at, win_start, win_end, label, opts)
-    if not C.parry_on or S.pvp_safe then return nil end
+    if not C.parry_on or S.pvp_safe or not S.is_active() then return nil end
     local now = tick()
     opts = opts or {}
     if opts.existing then opts = opts.existing end
@@ -1556,7 +1550,7 @@ end
 
 local _guard_now_seq = 0
 function guard_request_now(win_end, label)
-    if not C.parry_on or S.pvp_safe then return nil end
+    if not C.parry_on or S.pvp_safe or not S.is_active() then return nil end
     _guard_now_seq = _guard_now_seq + 1
     local now = tick()
     return guard_demand(tostring(label) .. "|" .. tostring(_guard_now_seq), now, now,
@@ -1619,6 +1613,7 @@ do
                 G.reblock_press_at = 0
                 G.session_edge = 0
                 G.refresh_at = 0
+                G.refresh_used = false
                 G.press_unconfirmed_since = 0
                 G.tap_key = nil
                 gtrace(fmt("DEFLECT attacker=%s block_ready=+%.0fms", tostring(attacker_name), (G.deflect_block_ready - now) * 1000))
@@ -1729,7 +1724,7 @@ end
 
 local _last_unsheathe = 0  -- prevent spamming
 function press_unsheathe()
-    if not C.auto_unsheathe then return end
+    if not C.auto_unsheathe or not S.is_active() then return end
     local now = tick()
     if now - _last_unsheathe < 0.4 then return end  -- cooldown: don't spam equip
     _last_unsheathe = now
@@ -1758,7 +1753,7 @@ end
 
 -- called every frame from combat_tick (also twice: before/after demand registration)
 function guard_tick(now)
-    if not C.parry_on or S.pvp_safe then
+    if not C.parry_on or S.pvp_safe or not S.is_active() then
         if G.down then _raw_release(S.pvp_safe and "pvp_safe" or "parry_off") end
         G.hold_until = 0
         for k in pairs(G.demands) do G.demands[k] = nil end
@@ -1766,6 +1761,7 @@ function guard_tick(now)
         G.reblock_press_at = 0
         G.session_edge = 0
         G.refresh_at = 0
+        G.refresh_used = false
         G.press_unconfirmed_since = 0
         G.tap_key = nil
         G.cover_abort_at = 0
@@ -1847,6 +1843,7 @@ function guard_tick(now)
         G.tap_key = nil
         G.session_edge = 0
         G.refresh_at = 0
+        G.refresh_used = false
         _raw_release("press_unconfirmed")
         gtrace("PRESS_UNCONFIRMED retry")
     end
@@ -1960,7 +1957,7 @@ function guard_tick(now)
     -- anywhere inside them). Re-press inside the current window (RetainGuard) until the
     -- whole active window is covered end-to-end.
     if blocking and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0
-        and G.tap_key == nil and now >= G.rejected_until then
+        and G.tap_key == nil and not G.refresh_used and now >= G.rejected_until then
         local rf = nil
         -- One RetainGuard refresh per guard session, timed as late as safely possible:
         -- the refreshed server window then reaches the furthest while overlapping the old one.
@@ -1982,6 +1979,7 @@ function guard_tick(now)
             if ok or rf.block_only then
                 G.reblock_release_at = now
                 G.tap_key = rf.key
+                G.refresh_used = true
                 gtrace(fmt("REFRESH schedule %s aim=%.2f", tostring(rf.label), dot or 0))
             else
                 guard_abort_attack(rf.attack_key, now, "aim lost before refresh")
@@ -2113,6 +2111,7 @@ function guard_tick(now)
 end
 
 function press_dodge()
+    if not C.dodge_on or not S.is_active() then return end
     if _isMobile and _inputDispatcher then
         pcall(function()
             _inputDispatcher.Touch("Dodge", true)
@@ -2492,6 +2491,7 @@ local _frag_total_rejected = 0
 
 -- helper: simulate pressing E (interact key)
 local function _press_interact()
+    if not C.auto_collect or not S.is_active() then return end
     if _isMobile and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Interact", true) end)
         task.delay(0.05, function()
@@ -2656,7 +2656,7 @@ task.spawn(function()
                         if not last_direct or (now - last_direct) >= FRAG_DIRECT_CD then
                             _frag_direct_last[target] = now
                             task.delay(0.15, function()
-                                if not _frag_collected_set[target] then
+                                if C.auto_collect and not _frag_collected_set[target] then
                                     pcall(function() _frag_collect_remote:FireServer(fid) end)
                                 end
                             end)
@@ -2878,7 +2878,7 @@ local _counter_stats = { fired = 0, skipped_exh = 0, skipped_combo = 0, skipped_
 -- Mobile: InputDispatcher.Touch is the native path (same as parry/block).
 local function _press_m1()
     -- HARD GATE: with auto counter OFF no synthetic attack input may ever leave this script.
-    if not C.auto_counter then return false end
+    if not C.auto_counter or not S.is_active() then return false end
     -- self-healing tap: release any stale hold FIRST (recovers from a lost release
     -- under lag), then press and schedule two releases so a dropped input event
     -- can never leave the game's HeldActions counter stuck at >=1 until respawn.
@@ -2913,6 +2913,21 @@ local function _press_m1()
         return true
     end
     return false
+end
+
+-- hard cancel: invalidates scheduled/retrying counters and releases synthetic M1
+S.cancel_counter = function()
+    _counter_fire_time = 0
+    _counter_last_event = 0
+    _counter_next_allowed = 0
+    _counter_last_attacker = nil
+    if _isMobile and _inputDispatcher then
+        pcall(function() _inputDispatcher.Touch("Attack", false) end)
+    elseif VIM then
+        pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
+    elseif mouse1release then
+        pcall(mouse1release)
+    end
 end
 
 -- tolerant own-defender check: a2 may be Character, Player, name string, or nil
@@ -2957,6 +2972,7 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
     local function elapsed_ms() return (tick() - _counter_fire_time) * 1000 end
     local function still_valid()
         if not C.auto_counter then _ctrace("  STOP auto_counter disabled"); return false end
+        if not S.is_active() then _ctrace("  STOP instance inactive/unhooked"); return false end
         if _counter_fire_time <= 0 then _ctrace("  STOP window expired"); return false end
         if _counter_fire_time ~= fire_id then _ctrace("  STOP superseded by new deflect"); return false end
         if C.smart_counter and S._smart_counter_gate then
@@ -3324,6 +3340,7 @@ do
             _npc_calibrate_attacker(attacker_name)
             if C.parry_visual then flash_parry() end
             if not C.auto_counter then _ctrace("  SKIP C.auto_counter is false"); return end
+            if not S.is_active() then _ctrace("  SKIP instance inactive/unhooked"); return end
             if not my_char or not alive(my_char) then _ctrace("  SKIP no character / dead"); return end
 
             local now = tick()
@@ -4120,6 +4137,7 @@ local function get_track_key(ek, id)
 end
 
 local function combat_tick()
+    if not S.is_active() then S.running = false; return end
     local me = LP.Character
     if not me or not alive(me) then
         -- release block if held when dead/no character
@@ -4236,7 +4254,7 @@ local function combat_tick()
             -- v7322 ShotFeintEnd: feintable shots stay uncommitted until Windup - 0.18s
             -- (PointBlank/Cone); Aimed is not feintable. Never press before that cutoff.
             if wkind ~= "Aimed" then
-                trigger_time = math.max(trigger_time, (windup - FEINT_COMMIT_LEAD - 0.08) + 0.005)
+                trigger_time = math.max(trigger_time, (windup - (S.feint_commit_lead or 0.18) - 0.08) + 0.005)
             end
             if elapsed < trigger_time then continue end
             if (now - S.last_p) < 0.10 then continue end  -- tighter cooldown for pistol
@@ -4330,6 +4348,7 @@ local function combat_tick()
                 or (type(ent.char.Name) == "string" and ent.char.Name:match("^Zombie") ~= nil)
         end
         local _is_npc = _is_npc_char and ((_is_zombie and C.zombie_parry) or ((not _is_zombie) and C.npc_parry))
+        local _entity_parry_ok = (not _is_npc_char) or _is_npc  -- AI duelists use player anims: honor npc/zombie toggles here too
         if _is_npc_char and C.npc_parry_dbg then
             local _npc_seen = S._npc_names_seen or {}
             S._npc_names_seen = _npc_seen
@@ -4419,13 +4438,12 @@ local function combat_tick()
                                     if C.npc_parry_dbg and ntp >= ntrig and not ninf._dbg_trig then
                                         ninf._dbg_trig = true
                                         local why = {}
-                                        if ninf.max_dot <= 0.15 then table.insert(why, fmt("dot=%.2f<=0.15", ninf.max_dot)) end
                                         if (now - S.last_p) < PARRY_CD then table.insert(why, "parry_cd") end
                                         if #why > 0 then
                                             warn(fmt("[npc-dbg] TRIGGER BLOCKED %s: %s", ent.char.Name, table.concat(why, ", ")))
                                         end
                                     end
-                                    if ntp >= ntrig and ninf.max_dot > 0.15 and (now - S.last_p) >= PARRY_CD then
+                                    if ntp >= ntrig and (now - S.last_p) >= PARRY_CD then
                                         smooth_face(mr, er)
                                         ninf.reacted = true
                                         S.last_p = now
@@ -4515,8 +4533,8 @@ local function combat_tick()
 
             -- v6: predictive threat gate (will this phase reach us?)
             local cur_dot = facing_dot(er, mp)
-            local gate_ok = should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit_gate, closing_speed, info.max_dot, is_dash, atk.ranged, cur_dot)
-            local parry_ok = C.parry_on and not S.pvp_safe
+            local gate_ok = should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit_gate, closing_speed, info.max_dot, is_dash, atk.ranged, cur_dot, atk.name, phase)
+            local parry_ok = C.parry_on and not S.pvp_safe and _entity_parry_ok
             if parry_ok and gate_ok and time_to_hit_gate <= 0.85 then
                 S._guard_attack_active = now
                 -- keep an already-held guard up through this incoming hit: releasing a
@@ -4539,8 +4557,9 @@ local function combat_tick()
             -- v7322: normal feint stays legal until FEINT_COMMIT_LEAD (0.18s) before hitStart.
             -- If our RTT lead lands only slightly past that cutoff, press just after the
             -- cutoff instead (still arrives before the hit as long as lead >= ping).
-            local feint_safe_lead = FEINT_COMMIT_LEAD - 0.015
-            if lead_real > feint_safe_lead and lead_real <= FEINT_COMMIT_LEAD + 0.045
+            local fcl = S.feint_commit_lead or 0.18
+            local feint_safe_lead = fcl - 0.015
+            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
                 and ping_s <= feint_safe_lead - 0.02 then
                 lead_real = feint_safe_lead
             end
@@ -5173,6 +5192,7 @@ local ZONE_HALF_ARC = math.rad(105)  -- half of 210 degree block arc
 
 local function unhook()
     S.running = false
+    if S.cancel_counter then pcall(S.cancel_counter) end
     for _, c in pairs(S.conns) do
         if typeof(c) == "RBXScriptConnection" then pcall(c.Disconnect, c) end
     end
@@ -5336,6 +5356,7 @@ local function make_toggle(parent, label, default, order, on_change, sub)
     btn.MouseButton1Click:Connect(function()
         enabled = not enabled; refresh()
         if on_change then on_change(enabled) end
+        pcall(save_config, C)
     end)
     return row
 end
@@ -6202,6 +6223,7 @@ local function build_menu()
     make_toggle(gb_counter, "auto counter-attack", C.auto_counter, 0, function(v)
         C.auto_counter = v
         counter_show(v)
+        if not v and S.cancel_counter then S.cancel_counter() end
     end)
     add_sub(counter_subs, make_toggle(gb_counter, "smart mode", C.smart_counter, 1, function(v) C.smart_counter = v end, true), C.auto_counter)
     add_sub(counter_subs, make_toggle(gb_counter, "fast strike only", C.fast_strike, 2, function(v) C.fast_strike = v end, true), C.auto_counter)
@@ -6470,7 +6492,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.40 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.41 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7428,6 +7450,7 @@ local function build_mobile_menu()
         btn.MouseButton1Click:Connect(function()
             enabled = not enabled; refresh()
             if on_change then on_change(enabled) end
+            pcall(save_config, C)
         end)
         return row
     end
@@ -7743,7 +7766,11 @@ local function build_mobile_menu()
     mob_section(cp, "counter", 20)
     local m_counter_subs = {}
     local function m_counter_show(v) for _, r in ipairs(m_counter_subs) do r.Visible = v end end
-    mob_toggle(cp, "auto counter-attack", C.auto_counter, 21, function(v) C.auto_counter = v; m_counter_show(v) end)
+    mob_toggle(cp, "auto counter-attack", C.auto_counter, 21, function(v)
+        C.auto_counter = v
+        m_counter_show(v)
+        if not v and S.cancel_counter then S.cancel_counter() end
+    end)
     m_add_sub(m_counter_subs, mob_toggle(cp, "smart mode", C.smart_counter, 22, function(v) C.smart_counter = v end, true), C.auto_counter)
     m_add_sub(m_counter_subs, mob_toggle(cp, "fast strike only", C.fast_strike, 23, function(v) C.fast_strike = v end, true), C.auto_counter)
 
@@ -7849,7 +7876,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.40 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.41 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8290,4 +8317,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.40 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.41 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
