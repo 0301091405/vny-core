@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.75
-    v5.75: v5.74 full rewrite + fix stray heartbeat call that errored every Heartbeat (dead parry + fps drop) (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
+    VNY // REMNANT v5.76
+    v5.76: exact Hitbox/Secbox OBB + stepped profile sweep, live part pose lock, independent per-phase parry scheduling with re-arm, auto-unsheathe OFF never draws / ON draws only at a due parry press (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1622,7 +1622,7 @@ local function mob_tap(btn, tid)
     return true
 end
 
------------- block / dodge / unsheathe (v7322 guard core) ------------
+------------ block / dodge / unsheathe (v7322 guard core, v5.76 unsheathe gating) ------------
 -- Rebuilt from the v7322 live dump (WeaponController / InputController /
 -- DefenseRules / CombatConfig / LagRules):
 --   * A block press sends BlockRequest(true) and opens a 0.18s DEFLECT window.
@@ -2200,11 +2200,11 @@ end
 
 local _last_unsheathe = 0
 function press_unsheathe(force)
-    -- reactive parry draw ignores the auto_unsheathe toggle: without a drawn weapon
-    -- the game cannot block at all, so parry would be silently dead
-    if (not force and not C.auto_unsheathe) or not S.is_active() then return end
+    -- Auto Unsheathe OFF never draws. ON draws only from guard_tick, right before
+    -- a scheduled block press for a real incoming hit (reactive parry draw).
+    if not C.auto_unsheathe or not S.is_active() then return false end
     local now = tick()
-    if now - _last_unsheathe < 0.4 then return end
+    if now - _last_unsheathe < 0.30 then return false end
     _last_unsheathe = now
     G.unsheathe_try = (G.unsheathe_try or 0) + 1
     local ord = _isMobile and { "disp", "mob", "vim", "key" } or { "vim", "disp", "key" }
@@ -2212,43 +2212,46 @@ function press_unsheathe(force)
     if meth == "disp" and _inputDispatcher then
         local tok, tres = pcall(function() return _inputDispatcher.Touch("Equip", true) end)
         task.delay(0.08, function() pcall(function() _inputDispatcher.Touch("Equip", false) end) end)
-        if tok and tres then return end
+        if tok and tres then return true end
     elseif meth == "mob" and _isMobile and _mob and _mob.equip and mob_tap then
         pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
-        return
+        return true
     elseif meth == "vim" and VIM then
         pcall(function()
             VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
             task.delay(0.08, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.One, false, game) end) end)
         end)
-        return
+        return true
     elseif meth == "key" and keypress then
         pcall(function()
             keypress(0x31)
             task.delay(0.08, function() pcall(function() keyrelease(0x31) end) end)
         end)
-        return
+        return true
     end
     if meth ~= "vim" and VIM then
         pcall(function()
             VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
             task.delay(0.08, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.One, false, game) end) end)
         end)
+        return true
     elseif meth ~= "disp" and _inputDispatcher then
         local tok, tres = pcall(function() return _inputDispatcher.Touch("Equip", true) end)
         task.delay(0.08, function() pcall(function() _inputDispatcher.Touch("Equip", false) end) end)
-        if tok and tres then return end
+        if tok and tres then return true end
     end
     if _isMobile and _mob and _mob.equip and mob_tap then
         pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
-        return
+        return true
     end
     if keypress then
         pcall(function()
             keypress(0x31)
             task.delay(0.08, function() pcall(function() keyrelease(0x31) end) end)
         end)
+        return true
     end
+    return false
 end
 
 function guard_tick(now)
@@ -2552,8 +2555,19 @@ function guard_tick(now)
                 G.reblock_press_at = now + 0.03
             end
         else
-            press_unsheathe(true)
+            press_unsheathe()
             G.reblock_press_at = now + 0.05
+        end
+    end
+
+    -- reactive draw: Auto Unsheathe ON only, and only when a block press is due
+    -- because of a predicted real hit. Drawing ~50ms ahead lets the block press
+    -- land on its scheduled time; sheathed + toggle OFF never draws.
+    if C.auto_unsheathe and next_due and not G.down and G.reblock_release_at == 0
+        and G.reblock_press_at == 0 and now >= G.rejected_until
+        and (now + (G.frame_lead or 0) + 0.055) >= next_due.press_at then
+        if not weapon_drawn() then
+            if press_unsheathe() then G.reblock_press_at = now + 0.05 end
         end
     end
 
@@ -2581,7 +2595,7 @@ function guard_tick(now)
                 end
             end
         elseif not weapon_drawn() then
-            press_unsheathe(true)
+            if press_unsheathe() then G.reblock_press_at = now + 0.05 end
         end
     end
 
@@ -4055,7 +4069,7 @@ local function is_weapon_drawn(char)
     return ok and val == true
 end
 
------------- combat engine (arena-aware, multi-threat) - v5.74 rewrite ------------
+------------ combat engine (arena-aware, multi-threat) - v5.76 rewrite ------------
 -- Smart counter decision engine (weapon reach, exhaustion worst case, attacker
 -- state, other incoming threats, parry history, busy windows).
 do
@@ -4329,6 +4343,407 @@ local function _reset_guard_for_respawn()
     S.tracking = {}
 end
 
+
+-- ================= v5.76 exact hitbox OBB geometry + live pose lock =================
+-- Mirrors v7322 HitboxSystem/SweptMeleeHitbox: the weapon rig part (Katana:
+-- Hitbox, Naginata: Secbox shaft in phase 1, Hitbox blade in phase 2) is swept
+-- continuously between frames against the target body. Stepped profiles from
+-- CombatConfig.MELEE_STEPPED_HITBOX_PROFILES, expressed from meta p1 (+X end)
+-- to p2 (-X end); live probe confirmed p1 is the part +X end:
+--   Katana Hitbox 4.13x0.66x0.68:    +X 30% @1.0x, 35% @1.3x, -X 35% @1.8x (Direction=+1)
+--   Naginata Secbox 5.755x0.66x0.68: +X 35% @1.8x, 35% @1.3x, -X 30% @1.0x (Direction=-1)
+--   Naginata Hitbox 3.38x0.66x0.68:  single box
+-- WeaponData Reach rows (7-tuples t,x1,y1,z1,x2,y2,z2) are the real part
+-- endpoints in attacker-root space (p1 = +X end, p2 = -X end); the live part
+-- CFrame closes the residual animation/root-motion gap at runtime.
+local PGEO = {}
+do
+    local STEP_S = 0.0085
+    local HALF_Y, HALF_Z = 0.33, 0.34
+    local PROFILES = {
+        katana = { { 0.00, 0.30, 1.0 }, { 0.30, 0.65, 1.3 }, { 0.65, 1.00, 1.8 } },
+        shaft  = { { 0.00, 0.35, 1.8 }, { 0.35, 0.70, 1.3 }, { 0.70, 1.00, 1.0 } },
+        single = { { 0.00, 1.00, 1.0 } },
+    }
+
+    local function seg_at(rows, n, t)
+        if t <= rows[1][1] then
+            local r = rows[1]
+            return r[2], r[3], r[4], r[5], r[6], r[7]
+        end
+        local last = rows[n]
+        if t >= last[1] then
+            return last[2], last[3], last[4], last[5], last[6], last[7]
+        end
+        for i = 1, n - 1 do
+            local a, b = rows[i], rows[i + 1]
+            if t >= a[1] and t <= b[1] then
+                local span = b[1] - a[1]
+                local u = 0
+                if span > 1e-6 then u = (t - a[1]) / span end
+                return a[2] + (b[2] - a[2]) * u, a[3] + (b[3] - a[3]) * u, a[4] + (b[4] - a[4]) * u,
+                       a[5] + (b[5] - a[5]) * u, a[6] + (b[6] - a[6]) * u, a[7] + (b[7] - a[7]) * u
+            end
+        end
+        return last[2], last[3], last[4], last[5], last[6], last[7]
+    end
+
+    local function basis_from_axis(u0x, u0y, u0z)
+        local rx, ry, rz = 1, 0, 0
+        if math.abs(u0x) > 0.9 then rx, ry, rz = 0, 1, 0 end
+        local u1x = u0y * rz - u0z * ry
+        local u1y = u0z * rx - u0x * rz
+        local u1z = u0x * ry - u0y * rx
+        local l = math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z)
+        if l < 1e-5 then u1x, u1y, u1z, l = 0, 1, 0, 1 end
+        u1x, u1y, u1z = u1x / l, u1y / l, u1z / l
+        local u2x = u0y * u1z - u0z * u1y
+        local u2y = u0z * u1x - u0x * u1z
+        local u2z = u0x * u1y - u0y * u1x
+        return u1x, u1y, u1z, u2x, u2y, u2z
+    end
+
+    local function obb_hits_aabb(cx, cy, cz,
+                                 u0x, u0y, u0z, u1x, u1y, u1z, u2x, u2y, u2z,
+                                 e0, e1, e2, minx, maxx, miny, maxy, minz, maxz)
+        local abs = math.abs
+        local bx = (minx + maxx) * 0.5
+        local by = (miny + maxy) * 0.5
+        local bz = (minz + maxz) * 0.5
+        local hx = (maxx - minx) * 0.5
+        local hy = (maxy - miny) * 0.5
+        local hz = (maxz - minz) * 0.5
+        local tx, ty, tz = cx - bx, cy - by, cz - bz
+        local a0x, a0y, a0z = abs(u0x), abs(u0y), abs(u0z)
+        local a1x, a1y, a1z = abs(u1x), abs(u1y), abs(u1z)
+        local a2x, a2y, a2z = abs(u2x), abs(u2y), abs(u2z)
+        if abs(tx) > hx + e0 * a0x + e1 * a1x + e2 * a2x then return false end
+        if abs(ty) > hy + e0 * a0y + e1 * a1y + e2 * a2y then return false end
+        if abs(tz) > hz + e0 * a0z + e1 * a1z + e2 * a2z then return false end
+        if abs(tx * u0x + ty * u0y + tz * u0z) > e0 + hx * a0x + hy * a0y + hz * a0z then return false end
+        if abs(tx * u1x + ty * u1y + tz * u1z) > e1 + hx * a1x + hy * a1y + hz * a1z then return false end
+        if abs(tx * u2x + ty * u2y + tz * u2z) > e2 + hx * a2x + hy * a2y + hz * a2z then return false end
+        local p, ra, rb
+        p = ty * u0z - tz * u0y
+        ra = e1 * abs(u1y * u0z - u1z * u0y) + e2 * abs(u2y * u0z - u2z * u0y)
+        rb = hy * a0z + hz * a0y
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tz * u0x - tx * u0z
+        ra = e1 * abs(u1z * u0x - u1x * u0z) + e2 * abs(u2z * u0x - u2x * u0z)
+        rb = hz * a0x + hx * a0z
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tx * u0y - ty * u0x
+        ra = e1 * abs(u1x * u0y - u1y * u0x) + e2 * abs(u2x * u0y - u2y * u0x)
+        rb = hx * a0y + hy * a0x
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = ty * u1z - tz * u1y
+        ra = e2 * abs(u2y * u1z - u2z * u1y) + e0 * abs(u0y * u1z - u0z * u1y)
+        rb = hy * a1z + hz * a1y
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tz * u1x - tx * u1z
+        ra = e2 * abs(u2z * u1x - u2x * u1z) + e0 * abs(u0z * u1x - u0x * u1z)
+        rb = hz * a1x + hx * a1z
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tx * u1y - ty * u1x
+        ra = e2 * abs(u2x * u1y - u2y * u1x) + e0 * abs(u0x * u1y - u0y * u1x)
+        rb = hx * a1y + hy * a1x
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = ty * u2z - tz * u2y
+        ra = e0 * abs(u0y * u2z - u0z * u2y) + e1 * abs(u1y * u2z - u1z * u2y)
+        rb = hy * a2z + hz * a2y
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tz * u2x - tx * u2z
+        ra = e0 * abs(u0z * u2x - u0x * u2z) + e1 * abs(u1z * u2x - u1x * u2z)
+        rb = hz * a2x + hx * a2z
+        if abs(p) > ra + rb + 1e-6 then return false end
+        p = tx * u2y - ty * u2x
+        ra = e0 * abs(u0x * u2y - u0y * u2x) + e1 * abs(u1x * u2y - u1y * u2x)
+        rb = hx * a2y + hy * a2x
+        if abs(p) > ra + rb + 1e-6 then return false end
+        return true
+    end
+
+    function PGEO.profile(weapon, phase, two_phase)
+        if weapon == "Katana" then return PROFILES.katana, "Hitbox" end
+        if weapon == "Naginata" then
+            if two_phase then
+                if phase == 1 then return PROFILES.shaft, "Secbox" end
+                return PROFILES.single, "Hitbox"
+            end
+            return PROFILES.single, "Hitbox"
+        end
+        return PROFILES.single, "Hitbox"
+    end
+
+    -- earliest real-seconds offset from now at which any profile sub-box touches
+    -- our body AABB, sweeping the animated part continuously
+    function PGEO.contact(ctx, rows, prof, tp, spd, dt_cap, corr)
+        local n = #rows
+        if n == 0 or not ctx or not prof then return nil end
+        if spd <= 0.05 then spd = 1 end
+        local first_t = rows[1][1]
+        local last_t = rows[n][1]
+        if tp > last_t + 0.005 then return nil end
+        local dt0 = 0
+        if tp < first_t then dt0 = (first_t - tp) / spd end
+        local dt1 = (last_t - tp) / spd
+        if dt1 < dt0 then return nil end
+        if dt_cap and dt1 > dt_cap then dt1 = dt_cap end
+        if dt1 < dt0 - 1e-6 then return nil end
+        local nsteps = math.ceil((dt1 - dt0) / STEP_S)
+        if nsteps < 1 then nsteps = 1 end
+        if nsteps > 150 then nsteps = 150 end
+
+        local ax, ay, az = ctx.ax, ctx.ay, ctx.az
+        local arx, ary, arz = ctx.arx, ctx.ary, ctx.arz
+        local aux, auy, auz = ctx.aux, ctx.auy, ctx.auz
+        local alx, aly, alz = ctx.alx, ctx.aly, ctx.alz
+        local qx, qy, qz = ctx.qx, ctx.qy, ctx.qz
+        local qrx, qry, qrz = ctx.qrx, ctx.qry, ctx.qrz
+        local qux, quy, quz = ctx.qux, ctx.quy, ctx.quz
+        local qlx, qly, qlz = ctx.qlx, ctx.qly, ctx.qlz
+        local minx, maxx, miny, maxy, minz, maxz = ctx.minx, ctx.maxx, ctx.miny, ctx.maxy, ctx.minz, ctx.maxz
+        local bcx, bcy, bcz, brad = (minx + maxx) * 0.5, (miny + maxy) * 0.5, (minz + maxz) * 0.5, ctx.brad
+        local om = ctx.om or 0
+        if om > 14 then om = 14 elseif om < -14 then om = -14 end
+        local latx, latz = ctx.latx or 0, ctx.latz or 0
+        local close = ctx.approach or 0
+        if close < 0 then close = 0 elseif close > 40 then close = 40 end
+        local lunge_d = ctx.lunge_d or 0
+        local d0 = ctx.d0 or 0
+        local max_close = ctx.max_close or 0
+        local cdx, cdy, cdz, cyaw = 0, 0, 0, 0
+        if corr then cdx, cdy, cdz, cyaw = corr[1], corr[2], corr[3], corr[4] end
+        local cy, sy = 1, 0
+        if cyaw ~= 0 then cy, sy = math.cos(cyaw), math.sin(cyaw) end
+        local nprof = #prof
+
+        local ri = 1
+        for si = 0, nsteps do
+            local dt = dt0 + (dt1 - dt0) * (si / nsteps)
+            local tc = tp + dt * spd
+            if tc < first_t then tc = first_t end
+            if tc > last_t then tc = last_t end
+            while ri < n and rows[ri + 1][1] <= tc do ri = ri + 1 end
+            local r1 = rows[ri]
+            local r2 = rows[ri + 1]
+            local x1, y1, z1, x2, y2, z2
+            if r2 and tc > r1[1] then
+                local span = r2[1] - r1[1]
+                local u = 0
+                if span > 1e-6 then u = (tc - r1[1]) / span end
+                if u > 1 then u = 1 end
+                x1 = r1[2] + (r2[2] - r1[2]) * u
+                y1 = r1[3] + (r2[3] - r1[3]) * u
+                z1 = r1[4] + (r2[4] - r1[4]) * u
+                x2 = r1[5] + (r2[5] - r1[5]) * u
+                y2 = r1[6] + (r2[6] - r1[6]) * u
+                z2 = r1[7] + (r2[7] - r1[7]) * u
+            else
+                x1, y1, z1, x2, y2, z2 = r1[2], r1[3], r1[4], r1[5], r1[6], r1[7]
+            end
+            if cyaw ~= 0 then
+                local nx1 = x1 * cy + z1 * sy
+                local nz1 = -x1 * sy + z1 * cy
+                x1, z1 = nx1, nz1
+                local nx2 = x2 * cy + z2 * sy
+                local nz2 = -x2 * sy + z2 * cy
+                x2, z2 = nx2, nz2
+            end
+            x1 = x1 + cdx; y1 = y1 + cdy; z1 = z1 + cdz
+            x2 = x2 + cdx; y2 = y2 + cdy; z2 = z2 + cdz
+
+            local closing = 0
+            if close > 0 then
+                closing = close * dt
+                if lunge_d > 0 then
+                    local s2 = tc
+                    if s2 > lunge_d then s2 = lunge_d end
+                    local lr = lunge_travel(s2, lunge_d) - d0
+                    if lr < 0 then lr = 0 end
+                    if closing > lr then closing = lr end
+                end
+            end
+            if closing > max_close then closing = max_close end
+            local lx, lz = latx * dt, latz * dt
+            local th = om * dt
+            local ct, st = 1, 0
+            if th ~= 0 then ct, st = math.cos(th), math.sin(th) end
+
+            for pi = 1, nprof do
+                local pr = prof[pi]
+                local fa, fb, sc = pr[1], pr[2], pr[3]
+                local pax = x1 + (x2 - x1) * fa
+                local pay = y1 + (y2 - y1) * fa
+                local paz = z1 + (z2 - z1) * fa
+                local pbx = x1 + (x2 - x1) * fb
+                local pby = y1 + (y2 - y1) * fb
+                local pbz = z1 + (z2 - z1) * fb
+                local mx, my, mz = (pax + pbx) * 0.5, (pay + pby) * 0.5, (paz + pbz) * 0.5
+                local dxl, dyl, dzl = pbx - pax, pby - pay, pbz - paz
+                local slen = math.sqrt(dxl * dxl + dyl * dyl + dzl * dzl)
+                if slen > 1e-4 then
+                    local fw = closing - mz
+                    local wcx = ax + arx * mx + aux * my + alx * fw + lx
+                    local wcy = ay + ary * mx + auy * my + aly * fw
+                    local wcz = az + arz * mx + auz * my + alz * fw + lz
+                    local wux = arx * dxl + aux * dyl - alx * dzl
+                    local wuy = ary * dxl + auy * dyl - aly * dzl
+                    local wuz = arz * dxl + auz * dyl - alz * dzl
+                    if th ~= 0 then
+                        local rx_, rz_ = wcx - ax, wcz - az
+                        wcx = ax + rx_ * ct + rz_ * st
+                        wcz = az - rx_ * st + rz_ * ct
+                        local ux_, uz_ = wux * ct + wuz * st, -wux * st + wuz * ct
+                        wux, wuz = ux_, uz_
+                    end
+                    local wl = math.sqrt(wux * wux + wuy * wuy + wuz * wuz)
+                    if wl > 1e-5 then
+                        local inv = 1 / wl
+                        wux, wuy, wuz = wux * inv, wuy * inv, wuz * inv
+                        local ddx, ddy, ddz = wcx - qx, wcy - qy, wcz - qz
+                        local k_cx = ddx * qrx + ddy * qry + ddz * qrz
+                        local k_cy = ddx * qux + ddy * quy + ddz * quz
+                        local k_cz = -(ddx * qlx + ddy * qly + ddz * qlz)
+                        local e0 = slen * 0.5
+                        local e1 = HALF_Y * sc
+                        local e2 = HALF_Z * sc
+                        local rsum = e0 + e1 + e2 + brad
+                        local bdx, bdy, bdz = k_cx - bcx, k_cy - bcy, k_cz - bcz
+                        if bdx * bdx + bdy * bdy + bdz * bdz <= rsum * rsum then
+                            local u0x = wux * qrx + wuy * qry + wuz * qrz
+                            local u0y = wux * qux + wuy * quy + wuz * quz
+                            local u0z = -(wux * qlx + wuy * qly + wuz * qlz)
+                            local u1x, u1y, u1z, u2x, u2y, u2z = basis_from_axis(u0x, u0y, u0z)
+                            if obb_hits_aabb(k_cx, k_cy, k_cz,
+                                    u0x, u0y, u0z, u1x, u1y, u1z, u2x, u2y, u2z,
+                                    e0, e1, e2, minx, maxx, miny, maxy, minz, maxz) then
+                                return dt
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- cached Hitbox/Secbox part lookup on the attacker character
+    function PGEO.parts(char, now)
+        if not char then return nil end
+        local cache = PGEO._parts
+        if not cache then cache = {}; PGEO._parts = cache end
+        local e = cache[char]
+        if e then
+            if (now - e.t) < 0.75 then
+                if e.hitbox and e.hitbox.Parent then return e end
+                if e.checked and not e.hitbox and (now - e.t) < 0.3 then return e end
+            end
+        end
+        e = { t = now, checked = true }
+        pcall(function()
+            local weapon = nil
+            for _, c in ipairs(char:GetChildren()) do
+                if c:IsA("Model") and (c:GetAttribute("IsWeapon") == true or c:GetAttribute("WeaponName") ~= nil) then
+                    weapon = c
+                    break
+                end
+            end
+            if not weapon then
+                for _, c in ipairs(char:GetChildren()) do
+                    if c:IsA("Model") then
+                        for _, d in ipairs(c:GetDescendants()) do
+                            if d:IsA("BasePart") and (d.Name == "Hitbox" or d.Name == "Secbox") then
+                                weapon = c
+                                break
+                            end
+                        end
+                        if weapon then break end
+                    end
+                end
+            end
+            if weapon then
+                e.weapon = weapon
+                for _, d in ipairs(weapon:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        if d.Name == "Hitbox" or d:GetAttribute("IsHitbox") == true then
+                            e.hitbox = e.hitbox or d
+                        end
+                        if d.Name == "Secbox" or d:GetAttribute("IsSecbox") == true then
+                            e.secbox = e.secbox or d
+                        end
+                    end
+                end
+            end
+        end)
+        cache[char] = e
+        return e
+    end
+
+    -- pose correction {dx,dy,dz,yaw} in attacker-local space locking metadata
+    -- rows to the live animated part CFrame at the current clip time
+    function PGEO.live_calib(char, part_name, rows, tp, root_cf, ckey, now)
+        if not char or not rows or #rows == 0 then return nil end
+        local e = PGEO.parts(char, now)
+        local part = e and ((part_name == "Secbox" and e.secbox) or e.hitbox) or nil
+        if not part or not part.Parent then return nil end
+        local ok, cf, sz = pcall(function() return part.CFrame, part.Size end)
+        if not ok or not cf or not sz then return nil end
+        local pos = cf.Position
+        local right = cf.RightVector
+        local half = (tonumber(sz.X) or 0) * 0.5
+        if half < 0.2 then return nil end
+        local l1x, l1y, l1z = pos.X - right.X * half, pos.Y - right.Y * half, pos.Z - right.Z * half
+        local l2x, l2y, l2z = pos.X + right.X * half, pos.Y + right.Y * half, pos.Z + right.Z * half
+        local x1, y1, z1, x2, y2, z2 = seg_at(rows, #rows, tp)
+        local rp = root_cf.Position
+        local R, U, L = root_cf.RightVector, root_cf.UpVector, root_cf.LookVector
+        local m1x = rp.X + R.X * x1 + U.X * y1 - L.X * z1
+        local m1z = rp.Z + R.Z * x1 + U.Z * y1 - L.Z * z1
+        local m2x = rp.X + R.X * x2 + U.X * y2 - L.X * z2
+        local m2z = rp.Z + R.Z * x2 + U.Z * y2 - L.Z * z2
+        local amx, amz = m2x - m1x, m2z - m1z
+        local alx, alz = l2x - l1x, l2z - l1z
+        local yaw = 0
+        if (amx * amx + amz * amz) > 0.04 and (alx * alx + alz * alz) > 0.04 then
+            yaw = math.atan2(amz * alx - amx * alz, amx * alx + amz * alz)
+        end
+        if yaw > 0.70 then yaw = 0.70 elseif yaw < -0.70 then yaw = -0.70 end
+        local cy, sy = math.cos(yaw), math.sin(yaw)
+        local rx1, rz1 = x1 * cy + z1 * sy, -x1 * sy + z1 * cy
+        local rx2, rz2 = x2 * cy + z2 * sy, -x2 * sy + z2 * cy
+        local w1x = rp.X + R.X * rx1 + U.X * y1 - L.X * rz1
+        local w1y = rp.Y + R.Y * rx1 + U.Y * y1 - L.Y * rz1
+        local w1z = rp.Z + R.Z * rx1 + U.Z * y1 - L.Z * rz1
+        local w2x = rp.X + R.X * rx2 + U.X * y2 - L.X * rz2
+        local w2y = rp.Y + R.Y * rx2 + U.Y * y2 - L.Y * rz2
+        local w2z = rp.Z + R.Z * rx2 + U.Z * y2 - L.Z * rz2
+        local mcx, mcy, mcz = (w1x + w2x) * 0.5, (w1y + w2y) * 0.5, (w1z + w2z) * 0.5
+        local lcx, lcy, lcz = (l1x + l2x) * 0.5, (l1y + l2y) * 0.5, (l1z + l2z) * 0.5
+        local ddx, ddy, ddz = lcx - mcx, lcy - mcy, lcz - mcz
+        if ddx * ddx + ddy * ddy + ddz * ddz > 16 then return nil end
+        local cdx = ddx * R.X + ddy * R.Y + ddz * R.Z
+        local cdy = ddx * U.X + ddy * U.Y + ddz * U.Z
+        local cdz = -(ddx * L.X + ddy * L.Y + ddz * L.Z)
+        if cdx > 2.2 then cdx = 2.2 elseif cdx < -2.2 then cdx = -2.2 end
+        if cdz > 2.2 then cdz = 2.2 elseif cdz < -2.2 then cdz = -2.2 end
+        if cdy > 1.2 then cdy = 1.2 elseif cdy < -1.2 then cdy = -1.2 end
+        local cache = PGEO._calib
+        if not cache then cache = {}; PGEO._calib = cache end
+        local prev = cache[ckey]
+        local out = { cdx, cdy, cdz, yaw }
+        if prev and now > prev.t and (now - prev.t) < 0.12 then
+            local k = 0.65
+            out[1] = prev.c[1] + (cdx - prev.c[1]) * k
+            out[2] = prev.c[2] + (cdy - prev.c[2]) * k
+            out[3] = prev.c[3] + (cdz - prev.c[3]) * k
+            out[4] = prev.c[4] + (yaw - prev.c[4]) * k
+        end
+        cache[ckey] = { c = out, t = now }
+        return out
+    end
+end
+
 local function combat_tick()
     if not S.is_active() then S.running = false; return end
     local me = LP.Character
@@ -4395,8 +4810,6 @@ local function combat_tick()
     local parry_ok = C.parry_on and not S.pvp_safe
     if not parry_ok and not C.dodge_on then return end
 
-    local sheathed_this_frame = is_weapon_sheathed() or false
-
     if S.fn % 6 == 0 then
         local w = get_weapon_name(LP.Character)
         if w and w ~= S.my_weapon then
@@ -4435,7 +4848,6 @@ local function combat_tick()
             wu.parried = true
             S.last_p = now
             S.parries += 1
-            if sheathed_this_frame then press_unsheathe(true) end
             guard_request_now(wu.time + fire_at + 0.12, "pistol_windup")
         end
     end
@@ -4450,10 +4862,6 @@ local function combat_tick()
         local ek = ent.key
         local ent_dist = mag(mp, er.Position)
         local closing_speed = update_approach(ek, ent_dist, now)
-        local approach_boost = 0
-        if closing_speed > 10 then approach_boost = 0.03
-        elseif closing_speed > 5 then approach_boost = 0.02 end
-
         -- feint pre-scan: feint cancels queued follow-up phases and holds an active
         -- guard only while the feint animation is visibly playing
         local _has_feint = false
@@ -4613,291 +5021,39 @@ local function combat_tick()
                 continue
             end
 
-            -- ================= known attack: guard scheduler =================
+            -- ================= known attack: exact hitbox guard scheduler =================
             local spd = track.Speed
-            if spd <= 0 then continue end
+            if type(spd) ~= "number" or spd <= 0.05 then continue end
             local tp = track.TimePosition
+            if type(tp) ~= "number" then continue end
             local key = get_track_key(ek, id)
             local info = S.tracking[key]
-
-            local fresh_threshold = DETECT_FRESH * spd
-            if tp < fresh_threshold then
-                if not info or info.reacted or (now - info.start) > 0.5 or info.track ~= track then
-                    if info then
-                        info.start = now; info.reacted = false; info.spd = spd
-                        info.max_dot = -1; info.track = track; info.phase = nil
-                    else
-                        info = { start = now, reacted = false, spd = spd, max_dot = -1, track = track }
-                        S.tracking[key] = info
-                    end
+            local clip_last = atk.hitend or (atk.hit + 0.30)
+            if atk.hit2 then
+                local e2 = atk.hit2end or (atk.hit2 + 0.30)
+                if e2 > clip_last then clip_last = e2 end
+            end
+            if info and (info.track ~= track or (info.last_tp and tp < info.last_tp - 0.12) or (now - info.start) > 3.4) then
+                info = nil
+            end
+            if not info then
+                if tp <= clip_last + 0.05 and tp >= -0.05 then
+                    info = { start = now, reacted = false, spd = spd, track = track, max_dot = -1,
+                             last_tp = tp, phases = {}, phase = 1, anim_id = id, char = ent.char }
+                    S.tracking[key] = info
                 end
             end
-            if not info or info.reacted then continue end
-            if info.track ~= track then continue end
+            if not info then continue end
+            info.last_tp = tp
+            info.spd = spd
+            if info.reacted then continue end
 
             local cur_dot = facing_dot(er, mp)
             info.max_dot = math.max(info.max_dot or -1, cur_dot)
-
-            local phase = info.phase or 1
-            if phase == 1 and atk.hit2 then
-                local lunge_d0 = atk.hit2end or atk.hitend or 0
-                local lunge_cap0 = 0
-                if lunge_d0 > 0 then
-                    lunge_cap0 = lunge_travel(lunge_d0, lunge_d0) - lunge_travel(tp, lunge_d0)
-                    if lunge_cap0 < 0 then lunge_cap0 = 0 end
-                end
-                if ent_dist > (atk.reach or SECBOX_RANGE) + lunge_cap0 then
-                    info.phase = 2
-                    phase = 2
-                end
-            end
-
-            local target_hit = (phase == 2 and atk.hit2) and atk.hit2 or atk.hit
-            if atk.ranged then
-                local travel = ent_dist / PISTOL_PROJ_SPEED
-                target_hit = target_hit + travel * spd
-            end
-
-            -- phase window in clip time -> real seconds from now
-            local phase_hit_start, phase_hit_end
-            if atk.ranged then
-                phase_hit_start = target_hit
-                phase_hit_end = target_hit + 0.10 * spd
-            elseif phase == 1 and atk.hit2 then
-                phase_hit_start = atk.hit
-                phase_hit_end = atk.hend or (atk.hit + 0.17)
-            elseif phase == 2 and atk.hit2 then
-                phase_hit_start = atk.hit2
-                phase_hit_end = atk.hit2end or (atk.hit2 + 0.25)
-            else
-                phase_hit_start = atk.hit
-                phase_hit_end = atk.hitend or (atk.hit + 0.20)
-            end
-            local t_win_start = math.max(0, (phase_hit_start - tp) / spd)
-            local t_win_end = math.max(t_win_start, (phase_hit_end - tp) / spd)
-
             local do_parry_ok = parry_ok and _entity_parry_ok
             if C.parry_on then smooth_face(mr, er) end
 
-            -- closing speed toward us
-            local approach = closing_speed or 0
-            pcall(function()
-                local ep = er.Position
-                local dx, dz = mp.X - ep.X, mp.Z - ep.Z
-                local dl = math.sqrt(dx * dx + dz * dz)
-                if dl > 0.05 then
-                    local ev = er.AssemblyLinearVelocity
-                    local mv = mr and mr.AssemblyLinearVelocity or nil
-                    if typeof(ev) == "Vector3" then
-                        local vx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
-                        local vz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
-                        local rel = (vx * dx + vz * dz) / dl
-                        if rel > approach then approach = rel end
-                    end
-                end
-            end)
-            if approach < 0 then approach = 0 elseif approach > 36 then approach = 36 end
-
-            -- threat gate: swept segment vs body box, then reach curve, then radial
-            local gate_ok, t_contact = false, nil
-            if atk.ranged then
-                if ent_dist <= 16 then
-                    gate_ok = true
-                    t_contact = t_win_start
-                end
-            else
-                local phase_reach = (phase == 2 and atk.reach2) or atk.reach
-                if not phase_reach then phase_reach = WEAPON_RANGE[atk.weapon] or 10 end
-                local lunge_d = atk.hit2end or atk.hitend or 0
-                local max_close = ent_dist - 4.4
-                if max_close < 0 then max_close = 0 end
-                local lunge_cap = 0
-                if lunge_d > 0 then
-                    local tp_l = tp
-                    if tp_l > lunge_d then tp_l = lunge_d end
-                    lunge_cap = lunge_travel(lunge_d, lunge_d) - lunge_travel(tp_l, lunge_d)
-                    if lunge_cap < 0 then lunge_cap = 0 end
-                end
-
-                if S._body_frame ~= S.fn then
-                    S._body_frame = S.fn
-                    S._body_bb = nil
-                    S._body_root = nil
-                    pcall(function()
-                        local mych = LP.Character
-                        local myr = mych and mych:FindFirstChild("HumanoidRootPart")
-                        if not myr then return end
-                        local qcf = myr.CFrame
-                        local qR, qU, qL = qcf.RightVector, qcf.UpVector, qcf.LookVector
-                        local qp = qcf.Position
-                        local minx, miny, minz = 1e9, 1e9, 1e9
-                        local maxx, maxy, maxz = -1e9, -1e9, -1e9
-                        local any = false
-                        for _, part in ipairs(mych:GetChildren()) do
-                            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
-                                local pp = part.Position
-                                local dx, dy, dz = pp.X - qp.X, pp.Y - qp.Y, pp.Z - qp.Z
-                                local cx = dx * qR.X + dy * qR.Y + dz * qR.Z
-                                local cy = dx * qU.X + dy * qU.Y + dz * qU.Z
-                                local cz = -(dx * qL.X + dy * qL.Y + dz * qL.Z)
-                                local pcf = part.CFrame
-                                local pR, pU, pL = pcf.RightVector, pcf.UpVector, pcf.LookVector
-                                local hs = part.Size * 0.5
-                                local ex = math.abs(pR:Dot(qR)) * hs.X + math.abs(pU:Dot(qR)) * hs.Y + math.abs(pL:Dot(qR)) * hs.Z
-                                local ey = math.abs(pR:Dot(qU)) * hs.X + math.abs(pU:Dot(qU)) * hs.Y + math.abs(pL:Dot(qU)) * hs.Z
-                                local ez = math.abs(pR:Dot(qL)) * hs.X + math.abs(pU:Dot(qL)) * hs.Y + math.abs(pL:Dot(qL)) * hs.Z
-                                if cx - ex < minx then minx = cx - ex end
-                                if cx + ex > maxx then maxx = cx + ex end
-                                if cy - ey < miny then miny = cy - ey end
-                                if cy + ey > maxy then maxy = cy + ey end
-                                if cz - ez < minz then minz = cz - ez end
-                                if cz + ez > maxz then maxz = cz + ez end
-                                any = true
-                            end
-                        end
-                        if any then
-                            local pad = 0.36
-                            S._body_bb = { minx = minx - pad, maxx = maxx + pad, miny = miny - pad, maxy = maxy + pad, minz = minz - pad, maxz = maxz + pad }
-                            S._body_root = {
-                                qx = qp.X, qy = qp.Y, qz = qp.Z,
-                                qrx = qR.X, qry = qR.Y, qrz = qR.Z,
-                                qux = qU.X, quy = qU.Y, quz = qU.Z,
-                                qlx = qL.X, qly = qL.Y, qlz = qL.Z,
-                            }
-                        end
-                    end)
-                end
-
-                local om_yaw, lat_x, lat_z = 0, 0, 0
-                if atk.seg and er and er.CFrame then
-                    pcall(function()
-                        if not S._look_prev then S._look_prev = {} end
-                        local lp = S._look_prev[ent.char]
-                        local lv = er.CFrame.LookVector
-                        local om_s = 0
-                        if lp then
-                            local dtl = now - lp.t
-                            if dtl > 0.004 and dtl < 0.22 then
-                                local cross_y = lp.z * lv.X - lp.x * lv.Z
-                                local dot_y = lp.x * lv.X + lp.z * lv.Z
-                                local raw = math.atan2(cross_y, dot_y) / dtl
-                                if raw > 12 then raw = 12 elseif raw < -12 then raw = -12 end
-                                om_s = lp.om and (lp.om * 0.55 + raw * 0.45) or raw
-                            end
-                        end
-                        om_yaw = om_s or 0
-                        S._look_prev[ent.char] = { x = lv.X, y = lv.Y, z = lv.Z, t = now, om = om_s }
-                    end)
-                    pcall(function()
-                        local ev = er.AssemblyLinearVelocity
-                        local mv = mr and mr.AssemblyLinearVelocity or nil
-                        if typeof(ev) == "Vector3" then
-                            local rx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
-                            local rz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
-                            local lv2 = er.CFrame.LookVector
-                            local fl = math.sqrt(lv2.X * lv2.X + lv2.Z * lv2.Z)
-                            if fl > 0.01 then
-                                local fx, fz = lv2.X / fl, lv2.Z / fl
-                                local fwd = rx * fx + rz * fz
-                                lat_x = rx - fx * fwd
-                                lat_z = rz - fz * fwd
-                                local lm = math.sqrt(lat_x * lat_x + lat_z * lat_z)
-                                if lm > 16 then lat_x = lat_x * 16 / lm; lat_z = lat_z * 16 / lm end
-                            end
-                        end
-                    end)
-                end
-
-                local geom_used = false
-                local sg = (phase == 2 and atk.seg2) or atk.seg
-                if sg and er and er.CFrame and S._body_bb and S._body_root then
-                    local actx = nil
-                    pcall(function()
-                        local acf = er.CFrame
-                        local aR, aU, aL = acf.RightVector, acf.UpVector, acf.LookVector
-                        local ap = acf.Position
-                        local br = S._body_root
-                        local bb = S._body_bb
-                        actx = {
-                            ax = ap.X, ay = ap.Y, az = ap.Z,
-                            arx = aR.X, ary = aR.Y, arz = aR.Z,
-                            aux = aU.X, auy = aU.Y, auz = aU.Z,
-                            alx = aL.X, aly = aL.Y, alz = aL.Z,
-                            qx = br.qx, qy = br.qy, qz = br.qz,
-                            qrx = br.qrx, qry = br.qry, qrz = br.qrz,
-                            qux = br.qux, quy = br.quy, quz = br.quz,
-                            qlx = br.qlx, qly = br.qly, qlz = br.qlz,
-                            minx = bb.minx, maxx = bb.maxx,
-                            miny = bb.miny, maxy = bb.maxy,
-                            minz = bb.minz, maxz = bb.maxz,
-                            om = om_yaw, latx = lat_x, latz = lat_z,
-                        }
-                    end)
-                    if actx then
-                        local seg_pad = 0.04
-                        if phase == 1 and atk.hit2 then seg_pad = 0.10 end
-                        t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d, seg_pad, max_close)
-                        geom_used = (t_contact ~= nil)
-                    end
-                end
-                if not t_contact and atk.curve then
-                    local c = (phase == 2 and atk.curve2) or atk.curve
-                    t_contact = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d, max_close)
-                    geom_used = (t_contact ~= nil)
-                end
-                if not t_contact then
-                    local ok_r, tc_r = should_parry_attack(ent_dist, phase_reach, t_win_start, t_win_end, approach, lunge_cap)
-                    if ok_r then
-                        gate_ok = true
-                        t_contact = tc_r
-                    end
-                else
-                    gate_ok = true
-                end
-                if gate_ok and geom_used and t_contact then
-                    local span = t_win_end - t_contact
-                    if span > 0.228 then
-                        local sh = 0.5 * span - 0.114
-                        if sh > 0.025 then sh = 0.025 end
-                        if sh > 0 then t_contact = t_contact + sh end
-                    end
-                end
-            end
-            if not t_contact then t_contact = t_win_start end
-            if gate_ok then info.gate_false_at = nil end
-
-            local ping_raw = S._ping_s or 0
-            local ping_s = S._ping_lead_s or ping_raw
-            local lead_real = math.min(PARRY_LEAD + ping_s + (G.path_lead_extra or 0) + (S.lead_bias or 0), PARRY_LEAD_MAX)
-            if lead_real < 0.005 then lead_real = 0.005 end
-            local fcl = S.feint_commit_lead or 0.18
-            local feint_safe_lead = fcl - 0.015
-            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
-                and ping_raw <= feint_safe_lead - 0.02 then
-                lead_real = feint_safe_lead
-            end
-
-            if do_parry_ok and gate_ok and t_contact <= 1.50 then
-                S._guard_attack_active = now
-                if G.down or G.blocking then
-                    local live_req = false
-                    for _, dd in pairs(G.demands) do
-                        if not dd.contact and dd.win_end >= now - 0.02 then live_req = true; break end
-                    end
-                    local press_due_in = t_contact - lead_real
-                    local just_contact = (now - (G.last_contact_at or 0)) < 0.14
-                    if not live_req and press_due_in > 0.44 then
-                        if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
-                    elseif not live_req and not just_contact then
-                        if (now - (G.feint_hold_at or -10)) < 0.50 then
-                            local hold_need = now + t_win_end + GUARD_TAIL
-                            if hold_need > G.hold_until then G.hold_until = hold_need end
-                        end
-                    end
-                end
-                if sheathed_this_frame then press_unsheathe(true) end
-            end
-
+            -- feint overlay: cancel queued hits and hold the guard while the feint plays
             if _has_feint then
                 info.reacted = true
                 S.feints += 1
@@ -4928,97 +5084,342 @@ local function combat_tick()
                 continue
             end
 
-            if not gate_ok then
-                if not info.gate_false_at or info.gate_false_s ~= info.start then
-                    info.gate_false_at = now
-                    info.gate_false_s = info.start
-                elseif now - info.gate_false_at >= 0.06 and not (phase == 1 and atk.hit2) then
-                    local akey2 = key .. "|" .. tostring(info.start)
-                    local dropped2 = false
-                    for fk, fd in pairs(G.demands) do
-                        if fd.attack_key == akey2 and not fd.contact then
-                            G.demands[fk] = nil
-                            dropped2 = true
+            -- attacker/body motion context shared by both phases
+            local approach = closing_speed or 0
+            pcall(function()
+                local ep = er.Position
+                local dx, dz = mp.X - ep.X, mp.Z - ep.Z
+                local dl = math.sqrt(dx * dx + dz * dz)
+                if dl > 0.05 then
+                    local ev = er.AssemblyLinearVelocity
+                    local mv = mr and mr.AssemblyLinearVelocity or nil
+                    if typeof(ev) == "Vector3" then
+                        local vx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
+                        local vz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
+                        local rel = (vx * dx + vz * dz) / dl
+                        if rel > approach then approach = rel end
+                    end
+                end
+            end)
+            if approach < 0 then approach = 0 elseif approach > 40 then approach = 40 end
+
+            if S._body_frame ~= S.fn then
+                S._body_frame = S.fn
+                S._body_bb = nil
+                S._body_root = nil
+                pcall(function()
+                    local mych = LP.Character
+                    local myr = mych and mych:FindFirstChild("HumanoidRootPart")
+                    if not myr then return end
+                    local qcf = myr.CFrame
+                    local qR, qU, qL = qcf.RightVector, qcf.UpVector, qcf.LookVector
+                    local qp = qcf.Position
+                    local minx, miny, minz = 1e9, 1e9, 1e9
+                    local maxx, maxy, maxz = -1e9, -1e9, -1e9
+                    local any = false
+                    for _, part in ipairs(mych:GetDescendants()) do
+                        if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                            local par = part.Parent
+                            if par == mych or (par ~= nil and par:IsA("Accessory")) then
+                                local pp = part.Position
+                                local dx, dy, dz = pp.X - qp.X, pp.Y - qp.Y, pp.Z - qp.Z
+                                local cx = dx * qR.X + dy * qR.Y + dz * qR.Z
+                                local cy = dx * qU.X + dy * qU.Y + dz * qU.Z
+                                local cz = -(dx * qL.X + dy * qL.Y + dz * qL.Z)
+                                local pcf = part.CFrame
+                                local pR, pU, pL = pcf.RightVector, pcf.UpVector, pcf.LookVector
+                                local hs = part.Size * 0.5
+                                local ex = math.abs(pR:Dot(qR)) * hs.X + math.abs(pU:Dot(qR)) * hs.Y + math.abs(pL:Dot(qR)) * hs.Z
+                                local ey = math.abs(pR:Dot(qU)) * hs.X + math.abs(pU:Dot(qU)) * hs.Y + math.abs(pL:Dot(qU)) * hs.Z
+                                local ez = math.abs(pR:Dot(qL)) * hs.X + math.abs(pU:Dot(qL)) * hs.Y + math.abs(pL:Dot(qL)) * hs.Z
+                                if cx - ex < minx then minx = cx - ex end
+                                if cx + ex > maxx then maxx = cx + ex end
+                                if cy - ey < miny then miny = cy - ey end
+                                if cy + ey > maxy then maxy = cy + ey end
+                                if cz - ez < minz then minz = cz - ez end
+                                if cz + ez > maxz then maxz = cz + ez end
+                                any = true
+                            end
                         end
                     end
-                    if dropped2 and (G.down or G.blocking) and next(G.demands) == nil then
-                        if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
+                    if any then
+                        local pad = 0.06
+                        local bminx, bmaxx = minx - pad, maxx + pad
+                        local bminy, bmaxy = miny - pad, maxy + pad
+                        local bminz, bmaxz = minz - pad, maxz + pad
+                        local hx, hy, hz = (bmaxx - bminx) * 0.5, (bmaxy - bminy) * 0.5, (bmaxz - bminz) * 0.5
+                        S._body_bb = { minx = bminx, maxx = bmaxx, miny = bminy, maxy = bmaxy, minz = bminz, maxz = bmaxz }
+                        S._body_root = {
+                            qx = qp.X, qy = qp.Y, qz = qp.Z,
+                            qrx = qR.X, qry = qR.Y, qrz = qR.Z,
+                            qux = qU.X, quy = qU.Y, quz = qU.Z,
+                            qlx = qL.X, qly = qL.Y, qlz = qL.Z,
+                            brad = math.sqrt(hx * hx + hy * hy + hz * hz),
+                        }
                     end
-                    info.gate_false_at = now
-                end
-                if phase == 1 and atk.hit2 then
-                    if tp > atk.hit - lead_real * spd then info.phase = 2 end
-                elseif tp > phase_hit_end + 0.03 then
-                    info.reacted = true
-                end
-                continue
+                end)
             end
 
-            if sheathed_this_frame and do_parry_ok then press_unsheathe(true) end
-
-            if do_parry_ok and C.face_enemy then
-                local snap_now = C.instant_face or (t_contact <= FACE_SNAP_WINDOW)
-                if not S._face_focus or t_contact < S._face_focus.t then
-                    S._face_focus = { er = er, t = t_contact, snap = snap_now }
-                end
+            local om_yaw, lat_x, lat_z = 0, 0, 0
+            if er and er.CFrame then
+                pcall(function()
+                    if not S._look_prev then S._look_prev = {} end
+                    local lp = S._look_prev[ent.char]
+                    local lv = er.CFrame.LookVector
+                    local om_s = 0
+                    if lp then
+                        local dtl = now - lp.t
+                        if dtl > 0.004 and dtl < 0.22 then
+                            local cross_y = lp.z * lv.X - lp.x * lv.Z
+                            local dot_y = lp.x * lv.X + lp.z * lv.Z
+                            local raw = math.atan2(cross_y, dot_y) / dtl
+                            if raw > 14 then raw = 14 elseif raw < -14 then raw = -14 end
+                            om_s = lp.om and (lp.om * 0.55 + raw * 0.45) or raw
+                        end
+                    end
+                    om_yaw = om_s or 0
+                    S._look_prev[ent.char] = { x = lv.X, y = lv.Y, z = lv.Z, t = now, om = om_s }
+                end)
+                pcall(function()
+                    local ev = er.AssemblyLinearVelocity
+                    local mv = mr and mr.AssemblyLinearVelocity or nil
+                    if typeof(ev) == "Vector3" then
+                        local rx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
+                        local rz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
+                        local lv2 = er.CFrame.LookVector
+                        local fl = math.sqrt(lv2.X * lv2.X + lv2.Z * lv2.Z)
+                        if fl > 0.01 then
+                            local fx, fz = lv2.X / fl, lv2.Z / fl
+                            local fwd = rx * fx + rz * fz
+                            lat_x = rx - fx * fwd
+                            lat_z = rz - fz * fwd
+                            local lm = math.sqrt(lat_x * lat_x + lat_z * lat_z)
+                            if lm > 16 then lat_x = lat_x * 16 / lm; lat_z = lat_z * 16 / lm end
+                        end
+                    end
+                end)
             end
 
-            local action_lead = (do_parry_ok and lead_real) or DODGE_LEAD
-            local time_to_action = t_contact - action_lead
-            if time_to_action > 0.02 then continue end
-
-            if C.dodge_on and C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
-                and (now - S.last_d) >= DODGE_CD then
-                info.reacted = true
-                if sheathed_this_frame then press_unsheathe(true) end
-                S.last_d = now
-                S.dodges += 1
-                press_dodge()
-                continue
-            end
-
-            if do_parry_ok then
-                local win_start_real = now + t_contact
-                local win_end_real = now + math.max(t_contact, t_win_end)
-                local phase_key = key .. "|" .. tostring(info.start) .. "|p" .. tostring(phase)
-                local atk_key = key .. "|" .. tostring(info.start)
-                guard_demand(phase_key, win_start_real - lead_real, win_start_real, win_end_real,
-                    fmt("%s.%s.p%d", atk.weapon, atk.name, phase),
-                    { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
-                      weapon = atk.weapon, anim_id = id, block_only = false, force_fresh = (phase == 2) })
-                S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
-                S.last_p = now
-                S.parries += 1
-                if sheathed_this_frame then press_unsheathe(true) end
-                if phase == 1 and atk.hit2 then
-                    info.phase = 2
-                else
-                    info.reacted = true
-                end
-            elseif C.dodge_on and (now - S.last_d) >= DODGE_CD then
-                info.reacted = true
-                if sheathed_this_frame then press_unsheathe(true) end
-                S.last_d = now
-                S.dodges += 1
-                press_dodge()
-            elseif tp > phase_hit_end + 0.05 then
-                if phase == 1 and atk.hit2 then
-                    info.phase = 2
-                else
-                    info.reacted = true
-                end
-            end
-
-            if info.reacted and C.combo_predict then
-                local ename = ent.char.Name
-                local chain = COMBO_CHAIN[atk.weapon]
-                local next_name = chain and chain[atk.name]
-                S.combo_state[ename] = {
-                    weapon = atk.weapon,
-                    last_atk = atk.name,
-                    time = now,
-                    next_pred = next_name,
+            local acf = er.CFrame
+            local actx = nil
+            if S._body_bb and S._body_root and acf then
+                local aR, aU, aL = acf.RightVector, acf.UpVector, acf.LookVector
+                local ap = acf.Position
+                local br = S._body_root
+                local bb = S._body_bb
+                actx = {
+                    ax = ap.X, ay = ap.Y, az = ap.Z,
+                    arx = aR.X, ary = aR.Y, arz = aR.Z,
+                    aux = aU.X, auy = aU.Y, auz = aU.Z,
+                    alx = aL.X, aly = aL.Y, alz = aL.Z,
+                    qx = br.qx, qy = br.qy, qz = br.qz,
+                    qrx = br.qrx, qry = br.qry, qrz = br.qrz,
+                    qux = br.qux, quy = br.quy, quz = br.quz,
+                    qlx = br.qlx, qly = br.qly, qlz = br.qlz,
+                    minx = bb.minx, maxx = bb.maxx,
+                    miny = bb.miny, maxy = bb.maxy,
+                    minz = bb.minz, maxz = bb.maxz,
+                    brad = br.brad or 1.5,
+                    om = om_yaw, latx = lat_x, latz = lat_z,
+                    approach = approach,
                 }
+            end
+
+            local nph = atk.hit2 and 2 or 1
+            for phase = 1, nph do
+                local ph = info.phases[phase]
+                if not ph then
+                    ph = { epoch = 0, pressed_epoch = nil, pressed_at = 0, gate_false_at = nil, done = false, resolved = false, dkey = nil }
+                    info.phases[phase] = ph
+                end
+                local ws_clip = atk.hit
+                local we_clip = atk.hitend or (atk.hit + 0.20)
+                if phase == 2 then
+                    ws_clip = atk.hit2
+                    we_clip = atk.hit2end or (atk.hit2 + 0.25)
+                elseif atk.hit2 then
+                    we_clip = atk.hitend or (atk.hit + 0.17)
+                end
+                local active_phase = (not ph.done) and (not ph.resolved) and (not (info.phase == 2 and phase == 1))
+                if active_phase and tp > we_clip + 0.03 then
+                    ph.done = true
+                    local dd = ph.dkey and G.demands[ph.dkey]
+                    if dd and not dd.contact and not dd.covered then G.demands[ph.dkey] = nil end
+                    active_phase = false
+                end
+                if active_phase then
+                    local t_win_start = math.max(0, (ws_clip - tp) / spd)
+                    local t_win_end = math.max(t_win_start, (we_clip - tp) / spd)
+                    local curd = ph.dkey and G.demands[ph.dkey] or nil
+                    if curd and curd.contact then ph.resolved = true end
+                    if not ph.resolved and t_win_start <= 0.85 then
+                        local gate_ok, t_contact = false, nil
+                        local rows = (phase == 2 and atk.seg2) or atk.seg
+                        if atk.ranged then
+                            if ent_dist <= 16 then
+                                gate_ok = true
+                                t_contact = t_win_start
+                            end
+                        else
+                            local lunge_d = atk.hit2end or atk.hitend or 0
+                            local max_close = ent_dist - 4.4
+                            if max_close < 0 then max_close = 0 end
+                            local d0 = 0
+                            if lunge_d > 0 then
+                                local tl = tp
+                                if tl > lunge_d then tl = lunge_d end
+                                if tl < 0 then tl = 0 end
+                                d0 = lunge_travel(tl, lunge_d)
+                            end
+                            if rows and #rows > 0 and actx then
+                                local prof, part_name = PGEO.profile(atk.weapon, phase, atk.hit2 ~= nil)
+                                local corr = nil
+                                local first_rt, last_rt = rows[1][1], rows[#rows][1]
+                                if tp >= first_rt - 0.01 and tp <= last_rt + 0.01 and C.parry_on then
+                                    local ck = key .. "|" .. tostring(info.start) .. "|" .. part_name
+                                    corr = PGEO.live_calib(ent.char, part_name, rows, tp, acf, ck, now)
+                                end
+                                actx.d0 = d0
+                                actx.lunge_d = lunge_d
+                                actx.max_close = max_close
+                                local dt_cap = t_win_end
+                                if dt_cap > 1.10 then dt_cap = 1.10 end
+                                local tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
+                                if tc and tc <= t_win_end + 0.05 then
+                                    gate_ok = true
+                                    t_contact = tc
+                                end
+                            else
+                                -- geometry unavailable: reach-curve / radial fallback
+                                local phase_reach = (phase == 2 and atk.reach2) or atk.reach or WEAPON_RANGE[atk.weapon] or 10
+                                local lunge_cap = 0
+                                if lunge_d > 0 then
+                                    lunge_cap = lunge_travel(lunge_d, lunge_d) - d0
+                                    if lunge_cap < 0 then lunge_cap = 0 end
+                                end
+                                if actx and atk.curve then
+                                    local c = (phase == 2 and atk.curve2) or atk.curve
+                                    local tc = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d, max_close)
+                                    if tc and tc >= t_win_start - 0.03 and tc <= t_win_end + 0.03 then
+                                        gate_ok = true
+                                        t_contact = math.max(t_win_start, tc)
+                                    end
+                                end
+                                if not gate_ok then
+                                    local ok_r, tc_r = should_parry_attack(ent_dist, phase_reach, t_win_start, t_win_end, approach, lunge_cap)
+                                    if ok_r then gate_ok = true; t_contact = tc_r end
+                                end
+                            end
+                        end
+
+                        if gate_ok and t_contact then
+                            ph.gate_false_at = nil
+                            local ping_raw = S._ping_s or 0
+                            local ping_s = S._ping_lead_s or ping_raw
+                            local lead_real = math.min(PARRY_LEAD + ping_s + (G.path_lead_extra or 0) + (S.lead_bias or 0), PARRY_LEAD_MAX)
+                            if lead_real < 0.005 then lead_real = 0.005 end
+                            local fcl = S.feint_commit_lead or 0.18
+                            local feint_safe_lead = fcl - 0.015
+                            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
+                                and ping_raw <= feint_safe_lead - 0.02 then
+                                lead_real = feint_safe_lead
+                            end
+                            local abs_c = now + t_contact
+                            local abs_end = now + math.max(t_contact, t_win_end)
+                            local action_lead = (do_parry_ok and lead_real) or DODGE_LEAD
+                            local time_to_action = t_contact - action_lead
+                            if C.dodge_on and C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
+                                and (now - S.last_d) >= DODGE_CD and time_to_action <= 0.02 then
+                                info.reacted = true
+                                S.last_d = now
+                                S.dodges += 1
+                                press_dodge()
+                            elseif do_parry_ok then
+                                if (now - (G.feint_hold_at or -10)) < 0.50 and G.down then
+                                    local hold_need = now + t_win_end + GUARD_TAIL
+                                    if hold_need > G.hold_until then G.hold_until = hold_need end
+                                end
+                                local fkey = key .. "|" .. tostring(info.start) .. "|p" .. tostring(phase)
+                                local press_at = abs_c - lead_real
+                                local cur2 = ph.dkey and G.demands[ph.dkey] or nil
+                                if ph.pressed_epoch ~= nil and ph.pressed_at and ph.pressed_at > 0 then
+                                    -- re-arm only when the armed press cannot cover the hit:
+                                    -- the prediction drifted later, or the demand vanished
+                                    local drift = abs_c - (ph.pressed_contact or abs_c)
+                                    local lost = (cur2 == nil)
+                                    if (drift > 0.045 or lost) and abs_c > now - 0.02 then
+                                        if cur2 and not cur2.contact then
+                                            G.demands[ph.dkey] = nil
+                                        end
+                                        ph.epoch = (ph.epoch or 0) + 1
+                                        ph.pressed_epoch = nil
+                                        ph.dkey = nil
+                                        ph.pressed_contact = nil
+                                        cur2 = nil
+                                    end
+                                end
+                                if ph.pressed_epoch == nil then
+                                    if now + 0.085 >= press_at then
+                                        local ekey = fkey .. ((ph.epoch or 0) > 0 and ("|r" .. tostring(ph.epoch)) or "")
+                                        ph.dkey = ekey
+                                        local dc = guard_demand(ekey, press_at, abs_c, abs_end,
+                                            fmt("%s.%s.p%d", atk.weapon, atk.name, phase), {
+                                                char = ent.char, peak_dot = info.max_dot, attack_key = fkey,
+                                                weapon = atk.weapon, anim_id = id, block_only = false,
+                                                force_fresh = (phase == 2 or (ph.epoch or 0) > 0),
+                                            })
+                                        if dc and dc.covered and dc.pressed_at and dc.pressed_at > 0 then
+                                            ph.pressed_epoch = ph.epoch or 0
+                                            ph.pressed_at = dc.pressed_at
+                                            ph.pressed_contact = abs_c
+                                            S.last_p = now
+                                            S.parries += 1
+                                            S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
+                                            if phase == nph and C.combo_predict then
+                                                local ename = ent.char.Name
+                                                local chain = COMBO_CHAIN[atk.weapon]
+                                                local next_name = chain and chain[atk.name]
+                                                S.combo_state[ename] = {
+                                                    weapon = atk.weapon,
+                                                    last_atk = atk.name,
+                                                    time = now,
+                                                    next_pred = next_name,
+                                                }
+                                            end
+                                        end
+                                    end
+                                elseif cur2 then
+                                    guard_demand(ph.dkey, press_at, abs_c, abs_end,
+                                        fmt("%s.%s.p%d", atk.weapon, atk.name, phase), {
+                                            char = ent.char, peak_dot = info.max_dot, attack_key = fkey,
+                                            weapon = atk.weapon, anim_id = id, block_only = false,
+                                            force_fresh = (phase == 2 or (ph.epoch or 0) > 0),
+                                        })
+                                end
+                                if C.face_enemy and t_contact <= 1.5 then
+                                    local snap_now = C.instant_face or (t_contact <= FACE_SNAP_WINDOW)
+                                    if not S._face_focus or t_contact < S._face_focus.t then
+                                        S._face_focus = { er = er, t = t_contact, snap = snap_now }
+                                    end
+                                end
+                            elseif C.dodge_on and (now - S.last_d) >= DODGE_CD and time_to_action <= 0.02 then
+                                info.reacted = true
+                                S.last_d = now
+                                S.dodges += 1
+                                press_dodge()
+                            end
+                        else
+                            local dd = ph.dkey and G.demands[ph.dkey]
+                            if dd and not dd.covered and not dd.contact then
+                                if not ph.gate_false_at then
+                                    ph.gate_false_at = now
+                                elseif now - ph.gate_false_at >= 0.05 then
+                                    G.demands[ph.dkey] = nil
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end
@@ -6811,7 +7212,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.75 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.76 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8108,7 +8509,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.75 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.76 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8357,7 +8758,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.75 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.76 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -8530,4 +8931,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.75 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.76 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
