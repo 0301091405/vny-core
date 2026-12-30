@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.54
-    v5.54: pit safe zone is ONLY the 2nd floor gallery (other floors + stairs parry-open), Training Hall always parry-open against NPC dummies
+    VNY // REMNANT v5.55
+    v5.55: Naginata shaft (non-lethal phase 1) gets +0.18 body pad in the directional sweep test for fast long-pole sweeps; pit 2nd floor-only safe zone + Training Hall parry-open
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1196,7 +1196,7 @@ local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge
     return nil
 end
 
-local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d)
+local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pad_extra)
     -- Exact segment vs body AABB test: blade/shaft centerline endpoints from Reach
     -- samples are moved to world space (attacker root + lunge forward shift), then into
     -- our root local space; ctx box already includes the blade cross-section padding.
@@ -1219,7 +1219,8 @@ local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d)
     local qrx, qry, qrz = ctx.qrx, ctx.qry, ctx.qrz
     local qux, quy, quz = ctx.qux, ctx.quy, ctx.quz
     local qlx, qly, qlz = ctx.qlx, ctx.qly, ctx.qlz
-    local minx, maxx, miny, maxy, minz, maxz = ctx.minx, ctx.maxx, ctx.miny, ctx.maxy, ctx.minz, ctx.maxz
+    local pad = pad_extra or 0
+    local minx, maxx, miny, maxy, minz, maxz = ctx.minx - pad, ctx.maxx + pad, ctx.miny - pad, ctx.maxy + pad, ctx.minz - pad, ctx.maxz + pad
     for i = 1, #curve do
         local sm = curve[i]
         local s = sm[1]
@@ -5103,7 +5104,12 @@ local function combat_tick()
                 local curve_used = false
                 if use_seg then
                     local sg = (phase == 2 and atk.seg2) or atk.seg
-                    t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d)
+                    -- Naginata shaft (non-lethal phase 1) sweeps a 5.75-stud pole very fast
+                    -- with root rotation; give it a little extra body margin so the long
+                    -- sweep is not missed between samples
+                    local seg_pad = 0
+                    if phase == 1 and atk.hit2 then seg_pad = 0.18 end
+                    t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d, seg_pad)
                     curve_used = (t_contact ~= nil)
                     if t_contact then
                         gate_ok = true
@@ -7145,7 +7151,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.54 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.55 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8533,7 +8539,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.54 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.55 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8977,4 +8983,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.54 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.55 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
