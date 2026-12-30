@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.49
-    v5.49: Naginata stability - shaft perfect parry releases guard and blade presses fresh, dump-based phase1->2 skip, long hit-window press centering
+    VNY // REMNANT v5.50
+    v5.50: Naginata sweep-curve contact timing - per-sample Reach blade/shaft radial reach + lunge model for exact contact prediction (time-varying, not max reach)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -464,18 +464,18 @@ end
 --                      lunge(s, D) = integral of 5 + 15*exp(-2.5*u/D) du (ATTACK_LUNGE_MAX/MIN/DECAY)
 do
     local meta = {
-        ["97838375577779"] = { 0.7333, nil,    8.654,  nil },    -- Katana.C1
-        ["112849345610605"] = { 0.8333, nil,    7.877,  nil },    -- Katana.C2
-        ["110118565334183"] = { 0.6833, nil,    8.370,  nil },    -- Katana.C3
-        ["73157373022947"] = { 0.5667, nil,    9.417,  nil },    -- Katana.C4
-        ["90677144009172"] = { 0.6667, nil,    8.095,  nil },    -- Katana.DF
-        ["118922256219489"] = { 0.6500, nil,    10.703, nil },    -- Katana.DB
-        ["111079647061043"] = { 0.8000, nil,    10.640, nil },    -- Naginata.C1
-        ["140214388536474"] = { 0.7000, 1.1667, 6.407,  8.874 },  -- Naginata.C2 shaft->blade
-        ["84150705528312"] = { 0.7833, nil,    11.135, nil },    -- Naginata.C3
-        ["134490218673713"] = { 0.7000, 1.2500, 6.931,  10.543 }, -- Naginata.C4 shaft->blade
-        ["93140146184990"] = { 0.6830, 1.1000, 7.080,  9.697 },   -- Naginata.DF shaft->blade
-        ["73607084782296"] = { 0.7000, nil,    12.708, nil },    -- Naginata.DB
+        ["97838375577779"] = { 0.7333, nil, 8.654, nil, 1.865, {{0.5500,4.74},{0.5667,5.36},{0.5833,6.09},{0.6000,6.61},{0.6167,6.79},{0.6333,6.66},{0.6500,6.55},{0.6667,6.42},{0.6833,6.28},{0.7000,6.15},{0.7167,6.03},{0.7333,5.93},{0.7333,5.93}}, nil }, -- Katana.Combo1
+        ["112849345610605"] = { 0.8333, nil, 7.877, nil, 1.217, {{0.5833,6.01},{0.6000,6.13},{0.6167,6.22},{0.6333,6.30},{0.6500,6.40},{0.6667,6.51},{0.6833,6.61},{0.7000,6.66},{0.7167,6.66},{0.7333,6.65},{0.7500,6.63},{0.7667,6.63},{0.7833,6.62},{0.8000,6.63},{0.8167,6.63},{0.8333,6.63},{0.8333,6.63}}, nil }, -- Katana.Combo2
+        ["110118565334183"] = { 0.6833, nil, 8.370, nil, 1.031, {{0.5000,4.44},{0.5167,5.27},{0.5333,6.17},{0.5500,6.88},{0.5667,7.24},{0.5833,7.34},{0.6000,7.34},{0.6167,7.27},{0.6333,7.14},{0.6500,6.99},{0.6667,6.86},{0.6833,6.77},{0.6833,6.77}}, nil }, -- Katana.Combo3
+        ["73157373022947"] = { 0.5667, nil, 9.417, nil, 2.395, {{0.4000,4.33},{0.4167,5.17},{0.4333,6.31},{0.4500,7.02},{0.4667,6.89},{0.4833,6.59},{0.5000,6.46},{0.5167,6.36},{0.5333,6.29},{0.5500,6.24},{0.5667,6.19}}, nil }, -- Katana.Combo4
+        ["90677144009172"] = { 0.6667, nil, 8.095, nil, 1.546, {{0.5000,5.96},{0.5167,6.05},{0.5333,6.11},{0.5500,6.13},{0.5667,6.18},{0.5833,6.22},{0.6000,6.28},{0.6167,6.34},{0.6333,6.41},{0.6500,6.48},{0.6667,6.55}}, nil }, -- Katana.DashAttackForward
+        ["118922256219489"] = { 0.6500, nil, 10.703, nil, 3.693, {{0.4333,4.58},{0.4500,4.71},{0.4667,4.99},{0.4833,5.38},{0.5000,5.84},{0.5167,6.28},{0.5333,6.63},{0.5500,6.87},{0.5667,6.98},{0.5833,7.01},{0.6000,6.98},{0.6167,6.93},{0.6333,6.89},{0.6500,6.83}}, nil }, -- Katana.DashAttackBackward
+        ["111079647061043"] = { 0.8000, nil, 10.640, nil, 2.271, {{0.5167,6.75},{0.5333,7.23},{0.5500,7.76},{0.5667,8.19},{0.5833,8.37},{0.6000,8.32},{0.6167,8.17},{0.6333,7.96},{0.6500,7.71},{0.6667,7.46},{0.6833,7.23},{0.7000,7.05},{0.7167,6.92},{0.7333,6.82},{0.7500,6.74},{0.7667,6.68},{0.7833,6.64},{0.8000,6.61},{0.8000,6.61}}, nil }, -- Naginata.Combo1
+        ["140214388536474"] = { 0.7000, 1.1667, 6.407, 8.874, 0.478, {{0.5333,5.66},{0.5500,5.72},{0.5667,5.78},{0.5833,5.84},{0.6000,5.90},{0.6167,5.93},{0.6333,5.91},{0.6500,5.86},{0.6667,5.79},{0.6833,5.70},{0.7000,5.56}}, {{0.9167,7.85},{0.9333,8.10},{0.9500,8.30},{0.9667,8.40},{0.9833,8.25},{1.0000,7.94},{1.0167,7.78},{1.0333,7.79},{1.0500,7.80},{1.0667,7.82},{1.0833,7.84},{1.1000,7.87},{1.1167,7.89},{1.1333,7.92},{1.1500,7.94},{1.1667,7.96}} }, -- Naginata.Combo2
+        ["84150705528312"] = { 0.7833, nil, 11.135, nil, 2.205, {{0.5833,7.90},{0.6000,8.27},{0.6167,8.61},{0.6333,8.85},{0.6500,8.93},{0.6667,8.89},{0.6833,8.81},{0.7000,8.69},{0.7167,8.52},{0.7333,8.30},{0.7500,8.02},{0.7667,7.69},{0.7833,7.31},{0.7833,7.31}}, nil }, -- Naginata.Combo3
+        ["134490218673713"] = { 0.7000, 1.2500, 6.931, 10.543, 1.039, {{0.5333,5.55},{0.5500,5.58},{0.5667,5.59},{0.5833,5.58},{0.6000,5.58},{0.6167,5.62},{0.6333,5.69},{0.6500,5.77},{0.6667,5.85},{0.6833,5.89},{0.7000,5.89}}, {{1.0167,7.62},{1.0333,8.03},{1.0500,8.47},{1.0667,8.80},{1.0833,9.01},{1.1000,9.20},{1.1167,9.38},{1.1333,9.50},{1.1500,9.41},{1.1667,9.18},{1.1833,8.99},{1.2000,8.84},{1.2167,8.73},{1.2333,8.66},{1.2500,8.61},{1.2500,8.61}} }, -- Naginata.Combo4
+        ["93140146184990"] = { 0.6830, 1.1000, 7.080, 9.697, 1.169, {{0.5167,4.99},{0.5333,5.17},{0.5500,5.39},{0.5667,5.61},{0.5833,5.79},{0.6000,5.89},{0.6167,5.91},{0.6333,5.87},{0.6500,5.78},{0.6667,5.59}}, {{0.9000,8.51},{0.9167,8.53},{0.9333,8.53},{0.9500,8.51},{0.9667,8.47},{0.9833,8.41},{1.0000,8.31},{1.0167,8.20},{1.0333,8.08},{1.0500,7.96},{1.0667,7.85},{1.0833,7.74},{1.1000,7.64},{1.1000,7.64}} }, -- Naginata.DashAttackForward
+        ["73607084782296"] = { 0.7000, nil, 12.708, nil, 4.506, {{0.5000,6.12},{0.5167,6.54},{0.5333,7.00},{0.5500,7.45},{0.5667,7.84},{0.5833,8.11},{0.6000,8.20},{0.6167,8.16},{0.6333,8.07},{0.6500,7.93},{0.6667,7.75},{0.6833,7.54},{0.7000,7.31}}, nil }, -- Naginata.DashAttackBackward
     }
     for id, m in pairs(meta) do
         local a = ATTACKS["rbxassetid://" .. id]
@@ -484,6 +484,9 @@ do
             a.hit2end = m[2]
             a.reach = m[3]
             a.reach2 = m[4]
+            a.h = m[5]
+            a.curve = m[6]
+            a.curve2 = m[7]
         end
     end
 end
@@ -1067,6 +1070,46 @@ local function lunge_travel(t, d)
         return 5 * t + 6 * d * (1 - math.exp(-2.5 * t / d))
     end
     return 5 * d + 6 * d * (1 - math.exp(-2.5)) + (5 + 15 * math.exp(-2.5)) * (t - d)
+end
+
+local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d)
+    -- Earliest hitbox sample where predicted distance <= blade/shaft radial reach + body margin.
+    -- curve = dump Reach samples {clip_time, max endpoint norm}; lunge closing uses dump law.
+    if not curve or #curve == 0 then return nil end
+    if not spd or spd <= 0.05 then spd = 1 end
+    local close = approach or 0
+    if close < 0 then close = 0 elseif close > 24 then close = 24 end
+    local d0 = 0
+    local tpc = tp
+    if lunge_d and lunge_d > 0 then
+        if tpc > lunge_d then tpc = lunge_d end
+        if tpc < 0 then tpc = 0 end
+        d0 = lunge_travel(tpc, lunge_d)
+    end
+    local c_h = h or 0
+    for i = 1, #curve do
+        local s = curve[i][1]
+        local r = curve[i][2]
+        if s >= tp - 0.02 then
+            local dt = (s - tp) / spd
+            if dt < 0 then dt = 0 end
+            local closing = 0
+            if close > 0 then
+                closing = close * dt
+                if lunge_d and lunge_d > 0 then
+                    local s2 = s
+                    if s2 > lunge_d then s2 = lunge_d end
+                    local lr = lunge_travel(s2, lunge_d) - d0
+                    if lr < 0 then lr = 0 end
+                    if closing > lr then closing = lr end
+                end
+            end
+            if dist - closing <= r + c_h then
+                return dt
+            end
+        end
+    end
+    return nil
 end
 
 local function should_parry_attack(dist, reach, t_start, t_end, approach, close_cap)
@@ -4716,11 +4759,31 @@ local function combat_tick()
                 local lunge_d = atk.hit2end or atk.hitend or 0
                 local lunge_cap = 0
                 if lunge_d > 0 then
-                    lunge_cap = lunge_travel(lunge_d, lunge_d) - lunge_travel(tp, lunge_d)
+                    local tp_l = tp
+                    if tp_l > lunge_d then tp_l = lunge_d end
+                    lunge_cap = lunge_travel(lunge_d, lunge_d) - lunge_travel(tp_l, lunge_d)
                     if lunge_cap < 0 then lunge_cap = 0 end
                 end
-                gate_ok, t_contact = should_parry_attack(ent_dist, phase_reach,
-                    t_win_start, t_win_end, approach, lunge_cap)
+                if atk.curve then
+                    local c = (phase == 2 and atk.curve2) or atk.curve
+                    t_contact = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d)
+                    if t_contact then
+                        gate_ok = true
+                        -- if the curve says contact is possible right at window open, keep
+                        -- the same long-window centring as the static path
+                        local span = t_win_end - t_contact
+                        if span > 0.176 then
+                            local sh = 0.5 * span - 0.088
+                            if sh > 0.04 then sh = 0.04 end
+                            if sh > 0 then t_contact = t_contact + sh end
+                        end
+                    else
+                        gate_ok = false
+                    end
+                else
+                    gate_ok, t_contact = should_parry_attack(ent_dist, phase_reach,
+                        t_win_start, t_win_end, approach, lunge_cap)
+                end
             end
             if not t_contact then t_contact = t_win_start end
 
@@ -6711,7 +6774,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.49 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.50 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8099,7 +8162,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.49 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.50 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8543,4 +8606,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.49 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.50 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
