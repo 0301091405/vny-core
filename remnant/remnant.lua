@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.65
-    v5.65: auto parry forces reactive unsheathe (independent of auto_unsheathe toggle), robust input path detection on quirky executors, InputDispatcher Equip draw, mobile touch rescan
+    VNY // REMNANT v5.66
+    v5.66: parry defends against party/clan/whitelisted attackers too (counter still skips them), weapon-drawn attribute fallback, HUD version + persistent input/sheath state
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1766,9 +1766,17 @@ local function guard_can_block()
 end
 
 local function guard_drawn()
-    if not WC then return true end
-    local ok, v = pcall(function() return WC.IsWeaponDrawn() end)
-    return (not ok) or v == true
+    if WC then
+        local ok, v = pcall(function() return WC.IsWeaponDrawn() end)
+        if ok and (v == true or v == false) then return v end
+    end
+    -- fallback: character attribute set by the game (works when require/module is blocked)
+    local ch = LP.Character
+    if ch then
+        local ok, v = pcall(function() return ch:GetAttribute("WeaponDrawn") end)
+        if ok and v ~= nil then return v == true end
+    end
+    return true
 end
 
 local function guard_unblock_native()
@@ -4014,6 +4022,12 @@ do
                 attacker_player = Players:FindFirstChild(attacker_name)
             end
             local attacker_is_npc = attacker_player == nil
+            -- parry still deflects party/clan/whitelisted attackers, but auto-counter must
+            -- not swing back at them (skip party/clan/whitelist toggles keep their meaning)
+            if attacker_char and (is_party_member(attacker_char) or is_clan_member(attacker_char) or is_whitelisted(attacker_char)) then
+                _ctrace("  SKIP counter: party/clan/whitelisted attacker (parry kept)")
+                return
+            end
             local same_debounce = attacker_is_npc and 0.25 or 0.9
             if attacker_name == _counter_last_attacker and (now - _counter_last_attacker_t) < same_debounce then
                 _ctrace(fmt("  SKIP same-attacker debounce %.2fs", same_debounce)); return
@@ -4916,7 +4930,7 @@ local function combat_tick()
             if not er then continue end
             local dist = (mp - er.Position).Magnitude
             if dist > 20 then continue end
-            if not should_react(er_char) then continue end
+            -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
             -- standoff windups handled by PistolShotRelease hook, skip here
             if wu.standoff then continue end
             -- distance-based trigger: center deflect window on estimated bullet impact
@@ -4954,7 +4968,7 @@ local function combat_tick()
         local er = hrp(ent.char)
         if not er or mag(mp, er.Position) > C.scan_range then continue end
 
-        if not should_react(ent.char) then continue end
+        -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
 
         local a = ent.anim
         if not a or not a.Parent then continue end
@@ -7467,7 +7481,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.65 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.66 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7667,7 +7681,7 @@ pcall(function()
             if not my_r or not er then return end
             local dist = (my_r.Position - er.Position).Magnitude
             if dist > 20 then return end
-            if not should_react(char) then return end
+            -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
             local n = tick()
             if (n - S.last_p) < 0.10 then return end
             -- standoff release: bullet fires soon after this
@@ -7719,7 +7733,7 @@ pcall(function()
             -- network delay: bullet already traveled ~0.08*120=9.6 studs
             -- only useful at close range where bullet hasn't passed yet
             if dist > 12 then return end
-            if not should_react(char) then return end
+            -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
             local n = tick()
             if (n - S.last_p) < 0.10 then return end
             -- skip if windup already handled this
@@ -7814,7 +7828,7 @@ pcall(function()
             if not my_r or not er then return end
             local dist = (my_r.Position - er.Position).Magnitude
             if dist > 18 then return end
-            if not should_react(char) then return end
+            -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
             local n = tick()
             if (n - S.last_p) < 0.10 then return end
             -- if windup already parried, skip
@@ -8855,7 +8869,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.65 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.66 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9175,13 +9189,13 @@ build_hud = function()
                 elseif S.pvp_safe then
                     lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
                     plain[#plain + 1] = "Parry OFF: safe zone"
-                elseif G and G.input_fail_at and (not G.input_ok_at or G.input_fail_at > G.input_ok_at)
-                    and (tick() - G.input_fail_at) < 4 then
+                elseif G and G.input_fail_at and (not G.input_ok_at or G.input_fail_at > G.input_ok_at) then
                     lines[#lines + 1] = '<font color="#e5484d">Parry OFF: input unavailable</font>'
                     plain[#plain + 1] = "Parry OFF: input unavailable"
                 else
                     local wdrawn = true
-                    if WC then pcall(function() wdrawn = WC.IsWeaponDrawn() == true end) end
+                    pcall(function() wdrawn = not is_weapon_sheathed() end)
+                    if wdrawn and WC then pcall(function() wdrawn = WC.IsWeaponDrawn() == true end) end
                     if not wdrawn then
                         lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: weapon sheathed</font>'
                         plain[#plain + 1] = "Parry OFF: weapon sheathed"
@@ -9213,6 +9227,8 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
+                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.66</font>'
+                plain[#plain + 1] = "VNY v5.66"
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9317,4 +9333,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.65 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.66 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
