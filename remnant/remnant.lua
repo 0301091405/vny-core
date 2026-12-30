@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.56
-    v5.56: parry input via native InputController.SetBlockHeld (works without VIM / on mobile), HUD reason when parry is off (toggle/safe zone); Naginata shaft pad + pit/Training fixes included
+    VNY // REMNANT v5.57
+    v5.57: deflect handlers force-clear InputController hold flag (failsafe against held block after parry); native input path + HUD parry reason from v5.56
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1934,6 +1934,12 @@ do
                 S._last_deflect_phase_at = now
                 -- release the synthetic key right away; costs nothing after a deflect
                 if G.down then _raw_release("deflect") end
+                -- failsafe: make sure the native InputController hold flag is cleared too
+                if G.ic then
+                    pcall(function()
+                        if G.ic.IsBlockHeld and G.ic.IsBlockHeld() then G.ic.SetBlockHeld(false) end
+                    end)
+                end
                 G.reblock_release_at = 0
                 G.reblock_press_at = 0
                 G.session_edge = 0
@@ -2044,6 +2050,11 @@ do
                     S._last_deflect_phase = 1
                     S._last_deflect_phase_at = now
                     if G.down then _raw_release("secbox_deflect") end
+                    if G.ic then
+                        pcall(function()
+                            if G.ic.IsBlockHeld and G.ic.IsBlockHeld() then G.ic.SetBlockHeld(false) end
+                        end)
+                    end
                     G.reblock_release_at = 0
                     G.reblock_press_at = 0
                     G.session_edge = 0
@@ -7182,7 +7193,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.56 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.57 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8570,7 +8581,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.56 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.57 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9021,4 +9032,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.56 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.57 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
