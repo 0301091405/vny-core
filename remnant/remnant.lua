@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.63
-    v5.63: Naginata sweep prediction - attacker yaw rate + lateral drift extrapolated into the blade/shaft sweep (spin no longer falls back to early radial contact); phase 2 live contact timing; shaft pad 0.10
+    VNY // REMNANT v5.64
+    v5.64: input hardening - watchdog tap release, native held-flag failsafe, InputDispatcher Touch fallback on PC, immediate undo of refused presses, HUD weapon-sheathed warning
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1756,6 +1756,22 @@ local function _raw_release(reason)
     elseif mouse2release then
         pcall(mouse2release)
     end
+    -- failsafe: never leave the native InputController held flag set from our own press
+    -- (executor quirks / errors in StopBlocking). Only clears when we owned the press.
+    if G.ic_owned and G.ic then
+        pcall(function()
+            if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true then
+                if type(G.ic.SetBlockHeld) == "function" then
+                    pcall(function() G.ic.SetBlockHeld(false) end)
+                end
+                if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+                    and type(G.ic.HandleBlockEnd) == "function" then
+                    pcall(function() G.ic.HandleBlockEnd() end)
+                end
+            end
+        end)
+        G.ic_owned = false
+    end
     G.path = nil
     G.touch_btn = nil
     G.down = false
@@ -1766,12 +1782,13 @@ local function _raw_release(reason)
 end
 
 local function press_block(reason)
-    if not C.parry_on or S.pvp_safe or not S.is_active() then return end
-    if G.down then return end
+    if not C.parry_on or S.pvp_safe or not S.is_active() then return false end
+    if G.down then return false end
     local was_blocking = false
     if WC then pcall(function() was_blocking = WC.IsBlocking() == true end) end
     guard_unblock_native()
     G.path = nil
+    G.ic_owned = false
     -- native InputController path first: SetBlockHeld(true, "Shared") calls the game's own
     -- HandleDefensePress (RetainGuard / StartBlocking) without VIM or touch simulation,
     -- so it works on PC, mobile and executors where VirtualInputManager is restricted
@@ -1795,14 +1812,30 @@ local function press_block(reason)
             pcall(function()
                 if type(G.ic.IsBlockHeld) == "function" then held = G.ic.IsBlockHeld() == true end
             end)
-            if held then G.path = "ic" end
+            if held then G.path = "ic"; G.ic_owned = true end
+        end
+    end
+    if G.path == nil and _inputDispatcher then
+        -- game InputDispatcher synthetic Touch route (Touch.shared=true): invokes the same
+        -- Block action -> InputController.SetBlockHeld(true, "Shared") without VIM; works on PC too
+        local ok = pcall(function() _inputDispatcher.Touch("Block", true) end)
+        if ok then
+            local held = false
+            pcall(function()
+                if G.ic and type(G.ic.IsBlockHeld) == "function" then
+                    held = G.ic.IsBlockHeld() == true
+                end
+            end)
+            if not held and WC then pcall(function() held = WC.IsBlocking() == true end) end
+            if held then
+                G.path = "disp"; G.ic_owned = true
+            else
+                pcall(function() _inputDispatcher.Touch("Block", false) end)
+            end
         end
     end
     if G.path == nil then
-        if _isMobile and _inputDispatcher then
-            G.path = "disp"
-            pcall(function() _inputDispatcher.Touch("Block", true) end)
-        elseif _isMobile and _mob and _mob.block and mob_touch_down then
+        if _isMobile and _mob and _mob.block and mob_touch_down then
             G.path = "mob"
             G.touch_btn = _mob.block
             pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
@@ -1816,6 +1849,7 @@ local function press_block(reason)
             pcall(mouse2press)
         end
     end
+    if G.path == nil then return false end
     G.down = true
     G.down_at = tick()
     -- TAP-ONLY (pistol-style): key is released after a short 60ms pulse; the game's
@@ -1832,6 +1866,19 @@ local function press_block(reason)
     G.press_count = G.press_count + 1
     block_release_at = 0
     gtrace(("PRESS #%d %s"):format(G.press_count, G.last_press_reason))
+    -- native + InputDispatcher paths start the guard synchronously: if the game refused
+    -- (sheathed / recovery / stun / action lock), undo the key at once instead of leaving
+    -- it held until the unconfirmed-press retry (source of held=true block=false pulses)
+    if (G.path == "ic" or G.path == "disp") and WC then
+        local started = false
+        pcall(function() started = WC.IsBlocking() == true end)
+        if not started then
+            G.tap_release_at = 0
+            _raw_release("press_refused")
+            return false
+        end
+    end
+    return true
 end
 
 function force_release_block()
@@ -2283,7 +2330,7 @@ function guard_tick(now)
     -- no DefenseRejected remote). Detect it, retract optimistic coverage, release the key
     -- and let the demand retry once the game allows blocking again.
     if WC and G.down and not blocking and G.press_unconfirmed_since > 0
-        and (now - G.press_unconfirmed_since) >= 0.075 then
+        and (now - G.press_unconfirmed_since) >= 0.055 then
         local since = G.press_unconfirmed_since
         for _, d in pairs(G.demands) do
             if d.covered and not d.contact and d.pressed_at and d.pressed_at >= since - 0.03 then
@@ -2480,24 +2527,28 @@ function guard_tick(now)
         elseif guard_drawn() then
             local still_blocking = guard_poll()
             if still_blocking or guard_can_block() then
-                press_block(G.tap_key and "tap_refresh" or "reblock")
-                local tk = G.tap_key
-                for _, d in pairs(G.demands) do
-                    if d.win_end >= now - 0.02 then
-                        if not d.covered then
-                            if d.press_at <= now + 0.045 and ((not d.force_fresh) or tk == d.key) then
-                                d.covered = true
+                local pressed = press_block(G.tap_key and "tap_refresh" or "reblock")
+                if pressed then
+                    local tk = G.tap_key
+                    for _, d in pairs(G.demands) do
+                        if d.win_end >= now - 0.02 then
+                            if not d.covered then
+                                if d.press_at <= now + 0.045 and ((not d.force_fresh) or tk == d.key) then
+                                    d.covered = true
+                                    d.pressed_at = now
+                                end
+                            elseif ((not d.force_fresh) or tk == d.key)
+                                and d.win_start <= now + DEFLECT_WINDOW - 0.01 then
+                                -- every press opens a fresh 0.18s deflect window for active phases
                                 d.pressed_at = now
                             end
-                        elseif ((not d.force_fresh) or tk == d.key)
-                            and d.win_start <= now + DEFLECT_WINDOW - 0.01 then
-                            -- every press opens a fresh 0.18s deflect window for active phases
-                            d.pressed_at = now
                         end
                     end
+                    G.tap_key = nil
+                    G.refresh_done_for = G.raised_at
+                else
+                    G.reblock_press_at = now + 0.03
                 end
-                G.tap_key = nil
-                G.refresh_done_for = G.raised_at
             else
                 -- guard dropped and CanBlock() is false (unblock/deflect/attack recovery):
                 -- keep the tap key and retry shortly. press verification also retries.
@@ -2518,12 +2569,21 @@ function guard_tick(now)
             guard_abort_attack(next_due.attack_key, now, fmt("aim lost before press dot=%.2f spin=%.0f", dot or 0, spin or 0))
             G.cover_abort_at = 0
         elseif guard_drawn() and guard_can_block() then
-            press_block("demand:" .. tostring(next_due.label))
-            for _, d in pairs(G.demands) do
-                if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03
-                    and ((not d.force_fresh) or d.key == next_due.key) then
-                    d.covered = true
-                    d.pressed_at = now
+            local pressed = press_block("demand:" .. tostring(next_due.label))
+            if pressed then
+                for _, d in pairs(G.demands) do
+                    if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03
+                        and ((not d.force_fresh) or d.key == next_due.key) then
+                        d.covered = true
+                        d.pressed_at = now
+                    end
+                end
+            else
+                for _, d in pairs(G.demands) do
+                    if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03
+                        and ((not d.force_fresh) or d.key == next_due.key) then
+                        d.press_at = now + 0.035
+                    end
                 end
             end
         elseif not guard_drawn() then
@@ -2590,6 +2650,38 @@ function press_dodge()
 end
 end
 
+-- v5.64 watchdog: independent of the main combat loop. A frame hitch / executor stall /
+-- long yield can never leave the synthetic block key down past the tap pulse, and any
+-- native InputController held flag set by our own press is cleared. Manual input is
+-- untouched (only acts while G.down or G.ic_owned is active).
+task.spawn(function()
+    while S.is_active() do
+        task.wait(0.02)
+        if not S.is_active() then break end
+        local now = tick()
+        if G.down then
+            local rel = G.tap_release_at or 0
+            if (rel > 0 and now >= rel + 0.05)
+                or (rel == 0 and G.down_at and (now - G.down_at) > 0.12) then
+                _raw_release("watchdog")
+                G.hold_until = 0
+            end
+        elseif G.ic_owned then
+            if G.ic then
+                pcall(function()
+                    if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true then
+                        pcall(function() G.ic.SetBlockHeld(false) end)
+                        if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+                            and type(G.ic.HandleBlockEnd) == "function" then
+                            pcall(function() G.ic.HandleBlockEnd() end)
+                        end
+                    end
+                end)
+            end
+            G.ic_owned = false
+        end
+    end
+end)
 
 
 ------------ party check (from dump: PartyUpdated + RequestPartySync remotes) ------------
@@ -7296,7 +7388,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.63 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.64 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8684,7 +8776,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.63 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.64 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9004,6 +9096,13 @@ build_hud = function()
                 elseif S.pvp_safe then
                     lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
                     plain[#plain + 1] = "Parry OFF: safe zone"
+                elseif not C.auto_unsheathe then
+                    local wdrawn = true
+                    if WC then pcall(function() wdrawn = WC.IsWeaponDrawn() == true end) end
+                    if not wdrawn then
+                        lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: weapon sheathed</font>'
+                        plain[#plain + 1] = "Parry OFF: weapon sheathed"
+                    end
                 end
                 add("Auto Dodge", C.dodge_on)
                 add("Auto Unsheathe", C.auto_unsheathe)
@@ -9135,4 +9234,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.63 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.64 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
