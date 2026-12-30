@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.57
-    v5.57: deflect handlers force-clear InputController hold flag (failsafe against held block after parry); native input path + HUD parry reason from v5.56
+    VNY // REMNANT v5.58
+    v5.58: lunge closing capped at LUNGE_STOP_DISTANCE 4.4 (no over-predicted close-range contacts/empty held guards); v5.57 deflect failsafe + v5.56 native input
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1104,7 +1104,7 @@ local function lunge_travel(t, d)
     return 5 * d + 6 * d * (1 - math.exp(-2.5)) + (5 + 15 * math.exp(-2.5)) * (t - d)
 end
 
-local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d)
+local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d, max_close)
     -- Earliest hitbox sample where predicted distance <= blade/shaft radial reach + body margin.
     -- curve = dump Reach samples {clip_time, max endpoint norm}; lunge closing uses dump law.
     if not curve or #curve == 0 then return nil end
@@ -1136,6 +1136,7 @@ local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d)
                     if closing > lr then closing = lr end
                 end
             end
+            if max_close and closing > max_close then closing = max_close end
             if dist - closing <= r + c_h then
                 return dt
             end
@@ -1144,7 +1145,7 @@ local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d)
     return nil
 end
 
-local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge_d)
+local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge_d, max_close)
     -- Directional sweep test: our root in attacker local space (lx,ly,lz), blade segment
     -- endpoints per sample from WeaponData.Reach; attacker lunge shifts local z by closing.
     if not curve or #curve == 0 then return nil end
@@ -1177,6 +1178,7 @@ local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge
                     if closing > lr then closing = lr end
                 end
             end
+            if max_close and closing > max_close then closing = max_close end
             local pz = lz + closing
             local x1, y1, z1 = sm[2], sm[3], sm[4]
             local dx, dy, dz = sm[5] - x1, sm[6] - y1, sm[7] - z1
@@ -1196,7 +1198,7 @@ local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge
     return nil
 end
 
-local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pad_extra)
+local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pad_extra, max_close)
     -- Exact segment vs body AABB test: blade/shaft centerline endpoints from Reach
     -- samples are moved to world space (attacker root + lunge forward shift), then into
     -- our root local space; ctx box already includes the blade cross-section padding.
@@ -1238,6 +1240,7 @@ local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pa
                     if closing > lr then closing = lr end
                 end
             end
+            if max_close and closing > max_close then closing = max_close end
             local x1, y1, z1 = sm[2], sm[3], sm[4]
             local x2, y2, z2 = sm[5], sm[6], sm[7]
             local fld = closing
@@ -5045,6 +5048,10 @@ local function combat_tick()
                     phase_reach = (WEAPON_RANGE[atk.weapon] or 10)
                 end
                 local lunge_d = atk.hit2end or atk.hitend or 0
+                -- attack lunge brakes and stops at LUNGE_STOP_DISTANCE (4.4 studs): never
+                -- credit closing that would carry the attacker past that distance
+                local max_close = ent_dist - 4.4
+                if max_close < 0 then max_close = 0 end
                 local lunge_cap = 0
                 if lunge_d > 0 then
                     local tp_l = tp
@@ -5151,7 +5158,7 @@ local function combat_tick()
                     -- sweep is not missed between samples
                     local seg_pad = 0
                     if phase == 1 and atk.hit2 then seg_pad = 0.18 end
-                    t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d, seg_pad)
+                    t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d, seg_pad, max_close)
                     curve_used = (t_contact ~= nil)
                     if t_contact then
                         gate_ok = true
@@ -5160,7 +5167,7 @@ local function combat_tick()
                     end
                 elseif atk.curve then
                     local c = (phase == 2 and atk.curve2) or atk.curve
-                    t_contact = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d)
+                    t_contact = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d, max_close)
                     curve_used = (t_contact ~= nil)
                     if t_contact then
                         gate_ok = true
@@ -7193,7 +7200,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.57 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.58 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8581,7 +8588,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.57 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.58 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9032,4 +9039,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.57 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.58 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
