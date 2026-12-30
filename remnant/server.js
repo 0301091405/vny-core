@@ -52,6 +52,7 @@ const DISCORD_ADMIN_IDS = (process.env.DISCORD_ADMIN_ID || '').split(',').map(s 
 const DISCORD_REDIRECT = `${SERVER_URL}/auth/discord/callback`;
 const OAUTH_RELAY_URL = (process.env.OAUTH_RELAY_URL || '').trim();
 const OAUTH_RELAY_SECRET = (process.env.OAUTH_RELAY_SECRET || '').trim();
+const OAUTH_ME_RELAY_URL = (process.env.OAUTH_ME_RELAY_URL || OAUTH_RELAY_URL.replace(/\/oauth\/token\/?$/, '/oauth/me')).trim();
 const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, ip, ua }
 const OAUTH_STATE_TTL = 10 * 60 * 1000; // 10 min — state is HMAC-signed, never kept in memory
 const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours (was 7 days)
@@ -171,6 +172,53 @@ async function relayTokenExchange(code) {
     } catch (e) {
         return { httpStatus: 0, json: null, error: String(e && e.message || e).slice(0, 100) };
     }
+}
+
+async function relayProfileFetch(accessToken) {
+    if (!OAUTH_ME_RELAY_URL || !OAUTH_RELAY_SECRET) return null;
+    try {
+        const res = await fetch(OAUTH_ME_RELAY_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-relay-secret': OAUTH_RELAY_SECRET, 'User-Agent': 'vny-remnant-relay' },
+            body: JSON.stringify({ access_token: accessToken }),
+        });
+        let relayJson = null;
+        try { relayJson = await res.json(); } catch {}
+        return { httpStatus: res.status, json: relayJson };
+    } catch (e) {
+        return { httpStatus: 0, json: null, error: String(e && e.message || e).slice(0, 100) };
+    }
+}
+
+async function fetchDiscordProfile(accessToken) {
+    // direct first; fall back to the Cloudflare relay when Render's IP is rate-limited
+    let directStatus = 'network';
+    try {
+        const userRes = await fetch('https://discord.com/api/users/@me', {
+            headers: { 'Authorization': `Bearer ${accessToken}` },
+        });
+        directStatus = userRes.status;
+        let user = null;
+        try { user = await userRes.json(); } catch {}
+        if (userRes.ok && user && user.id) {
+            return { ok: true, via: 'direct', status: userRes.status, directStatus, user };
+        }
+    } catch (e) {
+        directStatus = 'network';
+    }
+    const relay = await relayProfileFetch(accessToken);
+    const relayData = relay && relay.json ? relay.json.data : null;
+    if (relay && relay.httpStatus === 200 && relay.json && relay.json.ok && relayData && relayData.id) {
+        return { ok: true, via: 'relay', status: relay.json.status, directStatus, user: relayData };
+    }
+    const relayStatus = relay && relay.json ? relay.json.status : (relay ? relay.httpStatus : null);
+    return {
+        ok: false,
+        via: relay ? 'relay' : 'direct',
+        status: relay ? (relayStatus || relay.httpStatus || 'network') : directStatus,
+        directStatus,
+        error: (relay && relay.json && relay.json.error) || 'profile_fetch_failed'
+    };
 }
 
 async function exchangeDiscordCode(code) {
@@ -745,16 +793,14 @@ app.get('/auth/discord/callback', async (req, res) => {
         const tokenData = exchange.data;
         console.log(`[auth] token exchange ok: via=${exchange.via} direct_status=${exchange.directStatus}`);
 
-        // get user info
-        const userRes = await fetch('https://discord.com/api/users/@me', {
-            headers: { 'Authorization': `Bearer ${tokenData.access_token}` },
-        });
-        let user = null;
-        try { user = await userRes.json(); } catch {}
-        if (!userRes.ok || !user || !user.id) {
-            console.log(`[auth] profile fetch failed: status=${userRes.status}`);
-            return res.redirect('/auth/login?err=user&detail=http_' + userRes.status);
+        // get user info (direct first, Cloudflare relay fallback when Render's IP is rate-limited)
+        const profile = await fetchDiscordProfile(tokenData.access_token);
+        if (!profile.ok) {
+            console.log(`[auth] profile fetch failed: via=${profile.via} status=${profile.status} direct_status=${profile.directStatus}`);
+            return res.redirect('/auth/login?err=user&detail=http_' + encodeURIComponent(String(profile.status)));
         }
+        const user = profile.user;
+        console.log(`[auth] profile fetch ok: via=${profile.via} direct_status=${profile.directStatus} user=${user.username}`);
 
         // check if authorized
         if (!DISCORD_ADMIN_IDS.includes(user.id)) {
