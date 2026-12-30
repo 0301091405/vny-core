@@ -12,7 +12,7 @@ function chooseTarget(rawUrl) {
     const [path, query] = (rawUrl || '/').split('?');
     const suffix = query ? `?${query}` : '';
     if (path === '/hub/health') return { port: HUB_PORT, path: `/health${suffix}` };
-    if (path === '/sys/remnant') return { port: REMNANT_PORT, path: rawUrl };
+    if (path === '/sys/remnant' || path === '/sys/oauth') return { port: REMNANT_PORT, path: rawUrl };
     if (path === '/l' || path === '/a' || path === '/h' || path === '/dump' || path === '/dashboard') {
         return { port: REMNANT_PORT, path: rawUrl };
     }
