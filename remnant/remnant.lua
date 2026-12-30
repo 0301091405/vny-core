@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.43
-    v5.43: hard auto-counter off latch + dual-env instance token (stops stale/second instances), movement-aware exact-time parry
+    VNY // REMNANT v5.44
+    v5.44: shorter guard hold (no 0.6s block hold / 0.35s secbox hold / long release delays), movement-aware exact-time parry
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -150,7 +150,7 @@ local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hi
 local PARRY_LEAD_MAX = 0.60  -- hard cap (RTT-adaptive lead: arrival ~PARRY_LEAD before predicted contact)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
-local GUARD_TAIL       = 0.12   -- keep guard held this long after the contact window closes
+local GUARD_TAIL       = 0.08   -- keep guard held this long after the contact window closes
 local REBLOCK_GAP      = 0.03   -- release->press gap for a BlockImpact / refresh tap (RetainGuard)
 local REBLOCK_DELAY    = 0.045  -- delay after BlockImpact before the reblock tap
 local DEFLECT_ENDLAG_FALLBACK = 0.111
@@ -1345,7 +1345,7 @@ G = {
     refresh_at = 0,               -- earliest safe time for the single rolling RetainGuard refresh
     refresh_used = false,         -- rolling refresh already consumed this guard session
     press_unconfirmed_since = 0,  -- synthetic press sent; cleared once the game reports blocking
-    feint_hold_grace = 0.75,      -- v7322: hold an already-raised guard this long after a feint
+    feint_hold_grace = 0.55,      -- v7322: hold an already-raised guard this long after a feint
     refresh_done_for = nil,
     last_guard_caught_at = 0,
     last_combat_at = 0,
@@ -1667,10 +1667,20 @@ do
                         d.covered = true
                     end
                 end
-                if now + 0.60 > G.hold_until then G.hold_until = now + 0.60 end
+                -- Short hold after a resolved block: only keep guarding if another
+                -- non-contact demand (Naginata phase 2 / second attacker) is still live.
+                local keep_until = 0
+                for _, d in pairs(G.demands) do
+                    if not d.contact and d.win_end >= now - 0.02 then
+                        local ke = d.win_end + GUARD_TAIL
+                        if ke > keep_until then keep_until = ke end
+                    end
+                end
+                G.hold_until = math.max(now + 0.05, keep_until)
                 gtrace(fmt("BLOCKIMPACT attacker=%s release=+%.0fms block=+%.0fms",
                     tostring(attacker_name), (G.bi_release - now) * 1000, (G.bi_block_until - now) * 1000))
                 if C.auto_reblock and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0
+                    and keep_until > now + 0.10
                     and G.session_edge >= now + REBLOCK_DELAY + REBLOCK_GAP + 0.012 then
                     -- quick release -> press inside the server's retain window (RetainGuard).
                     -- A stale guard (window already closed) must NOT be released here: that
@@ -1705,7 +1715,6 @@ do
             S.conns.guard_secbox = sb.OnClientEvent:Connect(function(attacker_name, amount, a3, a4, a5, effect)
                 local now = tick()
                 G.last_combat_at = now
-                if now + 0.35 > G.hold_until then G.hold_until = now + 0.35 end
                 gtrace(fmt("SECBOX attacker=%s amount=%s effect=%s",
                     tostring(attacker_name), tostring(amount), tostring(effect)))
                 -- shaft hit resolved (perfect parry or blocked exhaustion hit): mark the
@@ -1717,6 +1726,16 @@ do
                         d.contact = true
                         d.consumed_at = now
                     end
+                end
+                if G.down then
+                    local keep_until = 0
+                    for _, d in pairs(G.demands) do
+                        if not d.contact and d.win_end >= now - 0.02 then
+                            local ke = d.win_end + GUARD_TAIL
+                            if ke > keep_until then keep_until = ke end
+                        end
+                    end
+                    G.hold_until = math.max(now + 0.05, keep_until)
                 end
             end)
         end
@@ -1885,7 +1904,7 @@ function guard_tick(now)
             G.demands[k] = nil
         elseif d.win_end >= now - 0.02 then
             has_active = true
-            if d.win_end > max_win_end then max_win_end = d.win_end end
+            if not d.contact and d.win_end > max_win_end then max_win_end = d.win_end end
             if not d.covered then
                 has_pending = true
                 -- a held guard only deflects inside its 0.18s window. Server-side the window
@@ -2109,8 +2128,8 @@ function guard_tick(now)
     -- keep the guard up forever: passive drain is 4/s and bait swings would guard-break us.
     if G.down and blocking and next_due == nil and tap_due == nil and now >= G.hold_until
         and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
-        local caught_recent = (now - (G.last_guard_caught_at or 0)) < 0.22
-        local recent_contact = (now - (G.last_combat_at or 0)) < 0.20
+        local caught_recent = (now - (G.last_guard_caught_at or 0)) < 0.04
+        local recent_contact = (now - (G.last_combat_at or 0)) < 0.04
         local pending_refresh = false
         for _, d in pairs(G.demands) do
             if d.win_end >= now - 0.02 and not d.covered and d.press_at <= now + 0.22 then
@@ -6549,7 +6568,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.43 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.44 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7937,7 +7956,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.43 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.44 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8381,4 +8400,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.43 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.44 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
