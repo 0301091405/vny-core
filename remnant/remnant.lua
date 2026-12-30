@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.50
-    v5.50: Naginata sweep-curve contact timing - per-sample Reach blade/shaft radial reach + lunge model for exact contact prediction (time-varying, not max reach)
+    VNY // REMNANT v5.51
+    v5.51: contact matching widened for late curve predictions (no stale hold/demand), ping peak collapses when ping falls, pit 2nd floor + Training Hall exempt from safe-zone parry disable
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -998,7 +998,9 @@ local function detect_arena_gui_inner()
     end
 end
 
--- PvP-safe zones: Sewers / Tunnel / Sanctuary / Training / Cave / Church + Pit gallery.
+-- PvP-safe zones: Sewers / Tunnel / Sanctuary / Cave / Church + Pit building (non-fighting).
+-- EXEMPT (parry stays enabled): Pit 2nd floor (gallery, DuellingPitSafeZoneBarrier boxes)
+-- and the Training Hall (IsInTrainingZone / zone "Training").
 -- Auto-parry is disabled automatically while S.pvp_safe is true (active Pit fight exempt).
 -- Same client controller runs on PC and mobile, so zone detection is identical on both.
 local _tp_ctrl_ref = nil
@@ -1006,7 +1008,31 @@ local _tp_ctrl_next_try = 0
 local function update_pvp_safe()
     local now = tick()
     local safe = (S.in_arena_building == true and S.in_arena ~= true)
-    if LP:GetAttribute("IsInTrainingZone") == true then safe = true end
+    if safe then
+        -- Pit 2nd floor (gallery): DuellingPitGeometry.IsPointInBoxes over the 16
+        -- DuellingPitSafeZoneBarrier boxes under Map.Functionals["1v1Zone"]
+        pcall(function()
+            local map = workspace:FindFirstChild("Map")
+            local funcs = map and map:FindFirstChild("Functionals")
+            local zoneFolder = funcs and funcs:FindFirstChild("1v1Zone")
+            local barrier = zoneFolder and zoneFolder:FindFirstChild("DuellingPitSafeZoneBarrier")
+            local ch = LP.Character
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if barrier and hrp then
+                local p = hrp.Position
+                for _, part in ipairs(barrier:GetChildren()) do
+                    if part:IsA("BasePart") then
+                        local lp = part.CFrame:PointToObjectSpace(p)
+                        local hs = part.Size * 0.5
+                        if math.abs(lp.X) <= hs.X and math.abs(lp.Y) <= hs.Y and math.abs(lp.Z) <= hs.Z then
+                            safe = false
+                            break
+                        end
+                    end
+                end
+            end
+        end)
+    end
     if not _tp_ctrl_ref and now >= _tp_ctrl_next_try then
         _tp_ctrl_next_try = now + 1.0
         pcall(function()
@@ -1029,10 +1055,14 @@ local function update_pvp_safe()
             end
         end)
     end
+    local in_training_attr = (LP:GetAttribute("IsInTrainingZone") == true)
+    local zone_training = (type(zone) == "string" and zone == "Training")
     if type(zone) == "string" and zone ~= "" then
         S.current_zone = zone
-        if zone ~= "City" then safe = true end
+        if zone ~= "City" and zone ~= "Training" then safe = true end
     end
+    -- Training Hall is exempt: parry stays enabled there (attr or zone name)
+    if in_training_attr or zone_training then safe = false end
     S.pvp_safe = safe
 end
 
@@ -1698,7 +1728,11 @@ do
                 local def_phase = 1
                 for _, d in pairs(G.demands) do
                     if d.win_end >= now - 0.02 then
-                        if d.win_start <= now + 0.03 then
+                        local d_match = (not d.char or not attacker_name or d.char.Name == attacker_name)
+                        -- sweep-curve predictions can sit up to ~150ms after the real
+                        -- contact moment; consume the matching demand instead of leaving
+                        -- a stale non-contact demand that would extend the next hold
+                        if d.win_start <= now + 0.03 or (d_match and d.win_start <= now + 0.15) then
                             d.covered = true
                             d.contact = true
                             d.consumed_at = now
@@ -1744,7 +1778,7 @@ do
                 G.last_contact_at = now
                 -- a regular block resolved this contact: stop refreshing this phase
                 for _, d in pairs(G.demands) do
-                    if d.win_start <= now + 0.03 and d.win_end >= now - 0.02
+                    if d.win_start <= now + 0.15 and d.win_end >= now - 0.02
                         and (not d.char or not attacker_name or d.char.Name == attacker_name) then
                         d.contact = true
                         d.covered = true
@@ -1806,11 +1840,11 @@ do
                     tostring(attacker_name), tostring(amount), tostring(effect),
                     shaft_deflect and " [DEFLECT]" or " [BLOCK]"))
                 for _, d in pairs(G.demands) do
-                    if d.win_start <= now + 0.03 and d.win_end >= now - 0.35 then
+                    if d.win_start <= now + 0.15 and d.win_end >= now - 0.35 then
                         d.covered = true
                         d.contact = true
                         d.consumed_at = now
-                    elseif shaft_deflect and d.win_end >= now - 0.02 and d.win_start > now + 0.03 then
+                    elseif shaft_deflect and d.win_end >= now - 0.02 and d.win_start > now + 0.15 then
                         d.covered = false   -- phase 2 (blade) will get its own fresh press
                     end
                 end
@@ -4310,7 +4344,7 @@ local function combat_tick()
     end
 
     S.fn += 1
-    if S.fn % 15 == 0 then
+    if S.fn % 10 == 0 then
         pcall(function()
             local stats = game:GetService("Stats")
             local net = stats and stats:FindFirstChild("Network")
@@ -4320,10 +4354,20 @@ local function combat_tick()
             if type(ms) == "number" and ms == ms and ms > 0 and ms < 1000 then
                 local ps = math.clamp(ms / 1000, 0, 0.5)
                 local pk = S._ping_peak_s or ps
-                if ps > pk then pk = ps else pk = math.max(ps, pk - 0.025) end
+                local prev = S._ping_prev_s or ps
+                if ps >= pk then
+                    pk = ps
+                elseif ps < prev - 0.004 then
+                    -- ping fell: the spike is over; collapse the buffer to at most 35ms
+                    pk = math.min(pk, ps + 0.035)
+                    if pk < ps then pk = ps end
+                else
+                    pk = math.max(ps, pk - 0.030)
+                end
+                S._ping_prev_s = ps
                 S._ping_s = ps          -- current RTT sample (deflect window model)
-                S._ping_peak_s = pk     -- decaying peak: lead stays safe right after a spike
-                S._ping_lead_s = pk     -- press lead uses the peak
+                S._ping_peak_s = pk     -- short-lived peak: no late press on a spike
+                S._ping_lead_s = pk     -- press lead uses the peak (collapses when ping falls)
             end
         end)
     end
@@ -6774,7 +6818,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.50 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.51 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8162,7 +8206,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.50 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.51 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8606,4 +8650,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.50 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.51 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
