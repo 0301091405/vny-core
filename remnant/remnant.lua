@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.44
-    v5.44: shorter guard hold (no 0.6s block hold / 0.35s secbox hold / long release delays), movement-aware exact-time parry
+    VNY // REMNANT v5.45
+    v5.45: hold hygiene - no 0.5s GuardCaught hold, feint hold capped & clamped 0.30s, GUARD_TAIL 0.06, stale guard dropped before far attacks
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -150,7 +150,7 @@ local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hi
 local PARRY_LEAD_MAX = 0.60  -- hard cap (RTT-adaptive lead: arrival ~PARRY_LEAD before predicted contact)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
-local GUARD_TAIL       = 0.08   -- keep guard held this long after the contact window closes
+local GUARD_TAIL       = 0.06   -- keep guard held this long after the contact window closes
 local REBLOCK_GAP      = 0.03   -- release->press gap for a BlockImpact / refresh tap (RetainGuard)
 local REBLOCK_DELAY    = 0.045  -- delay after BlockImpact before the reblock tap
 local DEFLECT_ENDLAG_FALLBACK = 0.111
@@ -1345,7 +1345,7 @@ G = {
     refresh_at = 0,               -- earliest safe time for the single rolling RetainGuard refresh
     refresh_used = false,         -- rolling refresh already consumed this guard session
     press_unconfirmed_since = 0,  -- synthetic press sent; cleared once the game reports blocking
-    feint_hold_grace = 0.55,      -- v7322: hold an already-raised guard this long after a feint
+    feint_hold_grace = 0.30,      -- v7322: hold an already-raised guard this long after a feint
     refresh_done_for = nil,
     last_guard_caught_at = 0,
     last_combat_at = 0,
@@ -1746,7 +1746,7 @@ do
                     local now = tick()
                     G.last_guard_caught_at = now
                     G.last_combat_at = now
-                    if now + 0.50 > G.hold_until then G.hold_until = now + 0.50 end
+                    if now + 0.08 > G.hold_until then G.hold_until = now + 0.08 end
                     gtrace(fmt("GUARDCAUGHT seq=%s", tostring(counter)))
                 end
             end)
@@ -4369,8 +4369,16 @@ local function combat_tick()
                 -- hit lands for free. Hold through the feint; a follow-up demand can still
                 -- refresh the deflect window or fall back to a regular held block.
                 if G.down or G.blocking then
-                    local fhold = now + (G.feint_hold_grace or 0.75)
-                    if fhold > G.hold_until then G.hold_until = fhold end
+                    -- the feinted attack will not land: cap the hold to the feint grace
+                    -- (preserve any other live non-contact demand's window)
+                    local fkeep = now + (G.feint_hold_grace or 0.30)
+                    for _, dd in pairs(G.demands) do
+                        if not dd.contact and dd.win_end >= now - 0.02 then
+                            local ke = dd.win_end + GUARD_TAIL
+                            if ke > fkeep then fkeep = ke end
+                        end
+                    end
+                    G.hold_until = fkeep
                 elseif next(G.demands) == nil then
                     G.hold_until = 0
                 end
@@ -4627,14 +4635,36 @@ local function combat_tick()
 
             local parry_ok = C.parry_on and not S.pvp_safe and _entity_parry_ok
 
-            -- keep an already-held guard up through the entire active window: releasing
-            -- a held guard starts WHIFF end-lag, so never let hold_until expire while an
-            -- attack that can reach us is still on its way
+            -- exact press timing: server BlockRequest arrival should land ~PARRY_LEAD
+            -- before predicted contact (Data Ping is RTT)
+            local ping_s = S._ping_s or 0
+            local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
+            local fcl = S.feint_commit_lead or 0.18
+            local feint_safe_lead = fcl - 0.015
+            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
+                and ping_s <= feint_safe_lead - 0.02 then
+                lead_real = feint_safe_lead
+            end
+
+            -- hold / release management while a guard is already up:
+            --  * contact soon (within the WHIFF-lock horizon): hold through its window
+            --  * another demand is already live (Naginata p2 / second attacker): hold
+            --  * far future contact with nothing else live: drop the stale guard now so
+            --    the next attack gets a fresh on-time press instead of a long stale hold
             if parry_ok and gate_ok and t_contact <= 0.85 then
                 S._guard_attack_active = now
                 if G.down or G.blocking then
-                    local hold_need = now + t_win_end + GUARD_TAIL
-                    if hold_need > G.hold_until then G.hold_until = hold_need end
+                    local live_req = false
+                    for _, dd in pairs(G.demands) do
+                        if not dd.contact and dd.win_end >= now - 0.02 then live_req = true; break end
+                    end
+                    local press_due_in = t_contact - lead_real
+                    if not live_req and press_due_in > 0.44 then
+                        if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
+                    elseif press_due_in <= 0.44 or live_req then
+                        local hold_need = now + t_win_end + GUARD_TAIL
+                        if hold_need > G.hold_until then G.hold_until = hold_need end
+                    end
                 end
                 -- reactive auto-unsheathe: only because an attack can actually reach us
                 if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
@@ -4652,8 +4682,16 @@ local function combat_tick()
                 if fdrop then
                     -- keep an already-raised guard through the feint (v7322 late feint)
                     if G.down or G.blocking then
-                        local fhold = now + (G.feint_hold_grace or 0.75)
-                        if fhold > G.hold_until then G.hold_until = fhold end
+                        -- cap the hold to the feint grace (feinted attack will not land);
+                        -- keep any other live non-contact demand's window
+                        local fkeep = now + (G.feint_hold_grace or 0.30)
+                        for _, dd in pairs(G.demands) do
+                            if not dd.contact and dd.win_end >= now - 0.02 then
+                                local ke = dd.win_end + GUARD_TAIL
+                                if ke > fkeep then fkeep = ke end
+                            end
+                        end
+                        G.hold_until = fkeep
                     elseif next(G.demands) == nil then
                         G.hold_until = 0
                     end
@@ -6568,7 +6606,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.44 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.45 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7956,7 +7994,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.44 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.45 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8400,4 +8438,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.44 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.45 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
