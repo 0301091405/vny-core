@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.55
-    v5.55: Naginata shaft (non-lethal phase 1) gets +0.18 body pad in the directional sweep test for fast long-pole sweeps; pit 2nd floor-only safe zone + Training Hall parry-open
+    VNY // REMNANT v5.56
+    v5.56: parry input via native InputController.SetBlockHeld (works without VIM / on mobile), HUD reason when parry is off (toggle/safe zone); Naginata shaft pad + pit/Training fixes included
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1625,6 +1625,7 @@ G = {
     cover_abort_at = 0,
     tap_key = nil,
     path = nil, touch_btn = nil,
+    ic = nil,                     -- cached InputController module (native SetBlockHeld path)
 }
 
 local function gtrace(_msg) end
@@ -1707,7 +1708,9 @@ end
 local function _raw_release(reason)
     if not G.down then return end
     local path = G.path
-    if path == "disp" and _inputDispatcher then
+    if path == "ic" and G.ic then
+        pcall(function() G.ic.SetBlockHeld(false) end)
+    elseif path == "disp" and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Block", false) end)
     elseif path == "mob" and G.touch_btn and mob_touch_up then
         pcall(function() mob_touch_up(G.touch_btn, T_BLOCK) end)
@@ -1737,21 +1740,49 @@ local function press_block(reason)
     if WC then pcall(function() was_blocking = WC.IsBlocking() == true end) end
     guard_unblock_native()
     G.path = nil
-    if _isMobile and _inputDispatcher then
-        G.path = "disp"
-        pcall(function() _inputDispatcher.Touch("Block", true) end)
-    elseif _isMobile and _mob and _mob.block and mob_touch_down then
-        G.path = "mob"
-        G.touch_btn = _mob.block
-        pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
-    elseif VIM then
-        -- clear a stale right button state, then press
-        G.path = "vim"
-        pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
-        pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
-    elseif mouse2press then
-        G.path = "evt"
-        pcall(mouse2press)
+    -- native InputController path first: SetBlockHeld(true, "Shared") calls the game's own
+    -- HandleDefensePress (RetainGuard / StartBlocking) without VIM or touch simulation,
+    -- so it works on PC, mobile and executors where VirtualInputManager is restricted
+    if G.ic == nil then
+        pcall(function()
+            local ps = LP:FindFirstChild("PlayerScripts")
+            local ctrl = ps and ps:FindFirstChild("Controllers")
+            local inst = ctrl and ctrl:FindFirstChild("InputController")
+            if inst then
+                local m = require(inst)
+                if type(m) == "table" and type(m.SetBlockHeld) == "function" then
+                    G.ic = m
+                end
+            end
+        end)
+    end
+    if G.ic then
+        local ok = pcall(function() G.ic.SetBlockHeld(true, "Shared") end)
+        if ok then
+            local held = true
+            pcall(function()
+                if type(G.ic.IsBlockHeld) == "function" then held = G.ic.IsBlockHeld() == true end
+            end)
+            if held then G.path = "ic" end
+        end
+    end
+    if G.path == nil then
+        if _isMobile and _inputDispatcher then
+            G.path = "disp"
+            pcall(function() _inputDispatcher.Touch("Block", true) end)
+        elseif _isMobile and _mob and _mob.block and mob_touch_down then
+            G.path = "mob"
+            G.touch_btn = _mob.block
+            pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
+        elseif VIM then
+            -- clear a stale right button state, then press
+            G.path = "vim"
+            pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
+            pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
+        elseif mouse2press then
+            G.path = "evt"
+            pcall(mouse2press)
+        end
     end
     G.down = true
     G.down_at = tick()
@@ -7151,7 +7182,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.55 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.56 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8539,7 +8570,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.55 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.56 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8853,6 +8884,13 @@ build_hud = function()
                     add("NPC Parry", C.npc_parry)
                     add("Zombie Parry", C.zombie_parry)
                 end
+                if not C.parry_on then
+                    lines[#lines + 1] = '<font color="#e5484d">Parry OFF: toggle disabled</font>'
+                    plain[#plain + 1] = "Parry OFF: toggle disabled"
+                elseif S.pvp_safe then
+                    lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
+                    plain[#plain + 1] = "Parry OFF: safe zone"
+                end
                 add("Auto Dodge", C.dodge_on)
                 add("Auto Unsheathe", C.auto_unsheathe)
                 add("Auto Collect", C.auto_collect)
@@ -8983,4 +9021,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.55 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.56 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
