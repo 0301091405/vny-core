@@ -51,8 +51,7 @@ const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
 const DISCORD_ADMIN_IDS = (process.env.DISCORD_ADMIN_ID || '').split(',').map(s => s.trim()).filter(Boolean);
 const DISCORD_REDIRECT = `${SERVER_URL}/auth/discord/callback`;
 const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, ip, ua }
-const oauthStates = new Map();   // state -> { created }
-const OAUTH_STATE_TTL = 300000;  // 5 min
+const OAUTH_STATE_TTL = 10 * 60 * 1000; // 10 min — state is HMAC-signed, never kept in memory
 const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours (was 7 days)
 const MAX_ADMIN_SESSIONS = 2; // max concurrent sessions per admin
 
@@ -114,6 +113,77 @@ function checkAuthRate(req) {
     entry.count++;
     if (entry.count > 10) return false;
     return true;
+}
+
+// --- stateless OAuth state (survives restarts/deploys/multi-instance) ---
+function oauthStateSecret() { return process.env.OAUTH_STATE_SECRET || DISCORD_CLIENT_SECRET || 'vny-oauth-state'; }
+function hmacHex(secret, data) { return crypto.createHmac('sha256', secret).update(data).digest('hex'); }
+function createOAuthState() {
+    const ts = Date.now().toString(36);
+    const nonce = crypto.randomBytes(16).toString('hex');
+    return `${ts}.${nonce}.${hmacHex(oauthStateSecret(), `${ts}.${nonce}`)}`;
+}
+function verifyOAuthState(state) {
+    if (typeof state !== 'string') return false;
+    const parts = state.split('.');
+    if (parts.length !== 3) return false;
+    const [tsRaw, nonce, sig] = parts;
+    const ts = parseInt(tsRaw, 36);
+    if (!Number.isFinite(ts)) return false;
+    const age = Date.now() - ts;
+    if (age < -60000 || age > OAUTH_STATE_TTL) return false;
+    const expected = hmacHex(oauthStateSecret(), `${tsRaw}.${nonce}`);
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// browser OAuth flow gets its own bucket and a much higher cap than script auth:
+// one login is 3 requests (page, redirect, callback); 10/5min locked the admin out mid-flow
+const oauthAttempts = new Map(); // ip -> { count, resetAt }
+function checkOAuthRate(req) {
+    const ip = getClientIP(req);
+    const now = Date.now();
+    let entry = oauthAttempts.get(ip);
+    if (!entry || now > entry.resetAt) {
+        entry = { count: 0, resetAt: now + 300000 };
+        oauthAttempts.set(ip, entry);
+    }
+    entry.count++;
+    return entry.count <= 40;
+}
+
+// diagnostic: checks client_id/client_secret against Discord token endpoint without logging in.
+// valid credentials + bogus code => invalid_grant; wrong secret => invalid_client.
+let _oauthProbeCache = { at: 0, result: null };
+async function oauthCredentialProbe() {
+    if (_oauthProbeCache.result && Date.now() - _oauthProbeCache.at < 60000) return _oauthProbeCache.result;
+    let result;
+    if (!DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET) {
+        result = { ok: false, error: 'oauth_env_missing' };
+    } else {
+        try {
+            const res = await fetch('https://discord.com/api/oauth2/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                    client_id: DISCORD_CLIENT_ID,
+                    client_secret: DISCORD_CLIENT_SECRET,
+                    grant_type: 'authorization_code',
+                    code: 'vny_credential_probe',
+                    redirect_uri: DISCORD_REDIRECT,
+                }),
+            });
+            let data = null;
+            try { data = await res.json(); } catch {}
+            const errCode = (data && data.error) || ('http_' + res.status);
+            result = { ok: errCode === 'invalid_grant', error: errCode };
+        } catch (e) {
+            result = { ok: false, error: 'network_' + String(e && e.message || e).slice(0, 80) };
+        }
+    }
+    _oauthProbeCache = { at: Date.now(), result };
+    return result;
 }
 
 // --- db (json file + Supabase Storage primary, GitHub fallback) ---
@@ -516,20 +586,36 @@ function adminAuth(req, res, next) {
 }
 
 // --- discord oauth routes ---
+function loginErrorText(req) {
+    const code = String(req.query.err || '');
+    const detail = String(req.query.detail || '').replace(/[^a-zA-Z0-9_ .-]/g, '').slice(0, 60);
+    if (code === 'state') return 'login expired or state was invalid — try again.';
+    if (code === 'token') return `Discord rejected the token exchange${detail ? ' (' + detail + ')' : ''}.`;
+    if (code === 'user') return 'could not read your Discord profile — try again.';
+    if (code === 'discord') return `Discord returned an error${detail ? ': ' + detail : ''}.`;
+    if (code === 'cfg') return 'Discord OAuth is not configured on this server.';
+    if (code === 'rate') return 'too many attempts — wait a minute and try again.';
+    return '';
+}
+
 app.get('/auth/login', (req, res) => {
-    if (!checkAuthRate(req)) return res.status(429).send('try later');
+    res.setHeader('Cache-Control', 'no-store');
     if (DISCORD_CLIENT_ID) {
+        const errText = loginErrorText(req);
+        const errHtml = errText ? `<div class="err">${errText.replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]))}</div>` : '';
         // minimal login page — no branding, no product name, nothing revealing
         res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>login</title>
 <style>*{margin:0;padding:0;box-sizing:border-box}body{background:#0a0a0a;color:#e0e0e0;font-family:'SF Mono','Cascadia Code','Consolas',monospace;display:flex;align-items:center;justify-content:center;min-height:100vh}
 .card{background:#111;border:1px solid #1c1c1c;border-radius:12px;padding:40px;text-align:center;max-width:380px;width:90%}
 .sub{font-size:11px;color:#555;margin-bottom:32px}
+.err{font-size:12px;color:#ef4444;margin-bottom:22px;line-height:1.5;word-break:break-word}
 .btn{display:inline-flex;align-items:center;gap:10px;background:#5865F2;color:#fff;border:none;padding:12px 28px;border-radius:8px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;transition:all .15s}
 .btn:hover{background:#4752C4;transform:translateY(-1px)}
 .btn svg{width:20px;height:20px}
 </style></head><body>
 <div class="card">
 <div class="sub">authentication required</div>
+${errHtml}
 <a class="btn" href="/auth/discord"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z"/></svg>continue</a>
 </div></body></html>`);
     } else {
@@ -538,15 +624,10 @@ app.get('/auth/login', (req, res) => {
 });
 
 app.get('/auth/discord', (req, res) => {
-    if (!DISCORD_CLIENT_ID) return res.redirect('/auth/login');
-    if (!checkAuthRate(req)) return res.status(429).send('too many attempts — try later');
-    // generate CSRF state token
-    const state = crypto.randomBytes(32).toString('hex');
-    oauthStates.set(state, { created: Date.now() });
-    // cleanup expired states
-    for (const [k, v] of oauthStates) {
-        if (Date.now() - v.created > OAUTH_STATE_TTL) oauthStates.delete(k);
-    }
+    if (!DISCORD_CLIENT_ID) return res.redirect('/auth/login?err=cfg');
+    if (!checkOAuthRate(req)) return res.status(429).send('too many attempts — try later');
+    // signed stateless CSRF state: valid across restarts and multiple instances
+    const state = createOAuthState();
     const params = new URLSearchParams({
         client_id: DISCORD_CLIENT_ID,
         redirect_uri: DISCORD_REDIRECT,
@@ -554,19 +635,31 @@ app.get('/auth/discord', (req, res) => {
         scope: 'identify',
         state,
     });
+    res.setHeader('Cache-Control', 'no-store');
     res.redirect(`https://discord.com/api/oauth2/authorize?${params}`);
 });
 
 app.get('/auth/discord/callback', async (req, res) => {
-    if (!checkAuthRate(req)) return res.status(429).send('too many attempts — try later');
-    const { code, state } = req.query;
-    if (!code || !state) return res.redirect('/auth/login');
-    // validate CSRF state
-    if (!oauthStates.has(state)) {
-        console.log('[auth] invalid or expired oauth state');
-        return res.redirect('/auth/login');
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkOAuthRate(req)) return res.status(429).send('too many attempts — wait a minute and try again');
+    const { code, state, error, error_description: errorDescription } = req.query;
+    if (error) {
+        console.log(`[auth] discord authorize error: ${error} ${errorDescription || ''}`);
+        return res.redirect('/auth/login?err=discord&detail=' + encodeURIComponent(String(error).slice(0, 40)));
     }
-    oauthStates.delete(state);
+    if (!code || !state) {
+        console.log('[auth] callback missing code or state');
+        return res.redirect('/auth/login?err=state');
+    }
+    // validate signed CSRF state (stateless — survives restarts/deploys)
+    if (!verifyOAuthState(String(state))) {
+        console.log('[auth] invalid or expired oauth state');
+        return res.redirect('/auth/login?err=state');
+    }
+    if (!DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET) {
+        console.log(`[auth] oauth env missing: client_id=${Boolean(DISCORD_CLIENT_ID)} client_secret=${Boolean(DISCORD_CLIENT_SECRET)}`);
+        return res.redirect('/auth/login?err=cfg');
+    }
     try {
         // exchange code for token
         const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
@@ -580,15 +673,24 @@ app.get('/auth/discord/callback', async (req, res) => {
                 redirect_uri: DISCORD_REDIRECT,
             }),
         });
-        if (!tokenRes.ok) throw new Error('token exchange failed');
-        const tokenData = await tokenRes.json();
+        let tokenData = null;
+        try { tokenData = await tokenRes.json(); } catch {}
+        if (!tokenRes.ok || !tokenData || !tokenData.access_token) {
+            const errCode = (tokenData && (tokenData.error || tokenData.message)) || ('http_' + tokenRes.status);
+            console.log(`[auth] token exchange failed: status=${tokenRes.status} error=${errCode} desc=${(tokenData && tokenData.error_description) || ''} redirect=${DISCORD_REDIRECT}`);
+            return res.redirect('/auth/login?err=token&detail=' + encodeURIComponent(String(errCode).slice(0, 40)));
+        }
 
         // get user info
         const userRes = await fetch('https://discord.com/api/users/@me', {
             headers: { 'Authorization': `Bearer ${tokenData.access_token}` },
         });
-        if (!userRes.ok) throw new Error('user fetch failed');
-        const user = await userRes.json();
+        let user = null;
+        try { user = await userRes.json(); } catch {}
+        if (!userRes.ok || !user || !user.id) {
+            console.log(`[auth] profile fetch failed: status=${userRes.status}`);
+            return res.redirect('/auth/login?err=user&detail=http_' + userRes.status);
+        }
 
         // check if authorized
         if (!DISCORD_ADMIN_IDS.includes(user.id)) {
@@ -597,8 +699,8 @@ app.get('/auth/discord/callback', async (req, res) => {
             addLog(db, 'security_alert', `unauthorized discord login attempt`, { discord_id: user.id, discord_name: user.username, ip: getClientIP(req) });
             saveDB(db);
             return res.status(403).send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>denied</title>
-<style>body{background:#0a0a0a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;font-size:14px}</style></head>
-<body>access denied</body></html>`);
+<style>body{background:#0a0a0a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;font-size:14px;text-align:center;line-height:1.8}</style></head>
+<body>access denied<br><span style="color:#777">account ${String(user.username || '').replace(/[<>&"]/g, '')} (${String(user.id).replace(/[^0-9]/g, '')}) is not on the admin list</span></body></html>`);
         }
 
         // enforce max concurrent sessions per admin (revoke oldest)
@@ -637,7 +739,7 @@ app.get('/auth/discord/callback', async (req, res) => {
         res.redirect('/dashboard');
     } catch (e) {
         console.log('[auth] discord callback error:', e.message);
-        res.redirect('/auth/login');
+        return res.redirect('/auth/login?err=token&detail=network');
     }
 });
 
@@ -1861,6 +1963,20 @@ function fmtDur(s) {
 app.get('/health', (req, res) => { res.status(200).end(); });
 
 // script-system health for the external status worker (no secrets, no auth)
+app.get('/sys/oauth', async (req, res) => {
+    // no secrets returned — only presence flags, redirect uri, admin count and a credential probe result
+    const probe = req.query.probe === '0' ? null : await oauthCredentialProbe();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+        ok: Boolean(DISCORD_CLIENT_ID && DISCORD_CLIENT_SECRET && DISCORD_ADMIN_IDS.length),
+        client_id_set: Boolean(DISCORD_CLIENT_ID),
+        client_secret_set: Boolean(DISCORD_CLIENT_SECRET),
+        admin_ids_count: DISCORD_ADMIN_IDS.length,
+        redirect_uri: DISCORD_REDIRECT,
+        credential_probe: probe
+    });
+});
+
 app.get('/sys/remnant', (req, res) => {
     const now = Date.now();
     const storage = USE_SUPABASE_STORAGE ? 'supabase' : (GITHUB_TOKEN ? 'github' : 'none');
@@ -1944,8 +2060,8 @@ app.listen(PORT, async () => {
         for (const [ip, entry] of loaderHits) {
             if (now > entry.resetAt) loaderHits.delete(ip);
         }
-        for (const [state, data] of oauthStates) {
-            if (now - data.created > OAUTH_STATE_TTL) oauthStates.delete(state);
+        for (const [ip, entry] of oauthAttempts) {
+            if (now > entry.resetAt) oauthAttempts.delete(ip);
         }
         // cleanup expired admin sessions
         for (const [token, sess] of adminSessions) {
