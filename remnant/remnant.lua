@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.46
-    v5.46: better perfect parry + tighter hold - ping-peak lead, early-biased lunge crossing, animation-locked feint hold, faster post-block release, later refresh window
+    VNY // REMNANT v5.47
+    v5.47: no M1-spam infinite hold (guard releases after each resolved contact), reach = ComboRange+0.5, bounded closing-travel prediction (no far swing parry)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1029,40 +1029,40 @@ end
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
 local function should_parry_attack(dist, weapon, atk_name, phase, t_start, t_end, approach)
-    -- Attack-specific effective reach from WeaponData.ComboRange (+~1 stud for the
-    -- weapon tip / body hitbox margin). Body facing is never a veto here.
+    -- Attack-specific effective reach = the game's own ComboRange (+0.5 stud tip
+    -- margin, NOT +1). Anything beyond this cannot be touched by the swing.
     local reach
     if weapon == "Katana" then
-        if atk_name == "C4" or atk_name == "DF" then reach = 10.0      -- primary 9
-        elseif atk_name == "DB" then reach = 12.0                     -- primary 11
-        else reach = 9.0 end                                          -- primary 8
+        if atk_name == "C4" or atk_name == "DF" then reach = 9.5       -- primary 9
+        elseif atk_name == "DB" then reach = 11.5                      -- primary 11
+        else reach = 8.5 end                                           -- primary 8
     elseif weapon == "Naginata" then
         if phase == 1 and (atk_name == "C2" or atk_name == "C4" or atk_name == "DF") then
-            reach = 8.5                                               -- shaft secondary 7
-        elseif atk_name == "DB" then reach = 15.0                     -- primary 14
-        else reach = 13.0 end                                         -- primary 12
+            reach = 7.5                                                -- shaft secondary 7
+        elseif atk_name == "DB" then reach = 14.5                      -- primary 14
+        else reach = 12.5 end                                          -- primary 12
     elseif weapon == "Pistol" then
-        reach = 24.0
+        reach = 20.0
     else
-        reach = (WEAPON_RANGE[weapon] or 10) + 1.0
+        reach = (WEAPON_RANGE[weapon] or 10) + 0.5
     end
 
-    -- Movement-aware contact prediction. Contact can only land inside the active
-    -- hitbox window [t_start, t_end] (seconds from now). approach is the current
-    -- relative closing speed toward us (held W / lunge), clamped to plausible values.
+    -- Movement-aware contact prediction. A target closing at `approach` (held W /
+    -- lunge) can enter reach during the active window, BUT attack lunge speed decays
+    -- (20 -> 5 studs/s) so total closing travel over the windup is bounded (~7 studs).
+    -- Credit at most CLOSE_CAP of travel; linear extrapolation over the whole window
+    -- made far swings raise the guard for nothing.
     local close = approach or 0
-    if close < 0 then close = 0 elseif close > 36 then close = 36 end
-    local d_start = dist - close * t_start
-    if d_start <= reach then
+    if close < 0 then close = 0 elseif close > 24 then close = 24 end
+    local CLOSE_CAP = 7.5
+    if dist - math.min(close * t_start, CLOSE_CAP) <= reach then
         return true, t_start
     end
     if close > 0.5 and t_end and t_end > t_start then
-        local t_cross_plain = (dist - reach) / close
-        if t_cross_plain >= t_start and t_cross_plain <= t_end then
-            -- Contact can only land inside the active window. Bias the predicted
-            -- crossing slightly early (closing speed often catches lunges late):
-            -- a too-early press is covered by the rolling refresh, a late one hits.
-            local t_cross = (dist - reach) / (close * 1.15)
+        if dist - math.min(close * t_end, CLOSE_CAP) <= reach then
+            local need = dist - reach
+            if need < 0 then need = 0 end
+            local t_cross = need / close
             if t_cross < t_start then t_cross = t_start end
             if t_cross > t_end then t_cross = t_end end
             return true, t_cross
@@ -1070,7 +1070,6 @@ local function should_parry_attack(dist, weapon, atk_name, phase, t_start, t_end
     end
     return false, nil
 end
-
 -- approach velocity: track if enemy is closing on us
 local function update_approach(ek, dist, now)
     local prev = S.ent_pos[ek]
@@ -1357,6 +1356,7 @@ G = {
     last_guard_caught_at = 0,
     last_combat_at = 0,
     hold_until = 0,
+    last_contact_at = 0,           -- last DeflectSuccess / BlockImpact / GuardCaught / Secbox hit
     demands = {},
     look = {},
     press_count = 0, last_press_reason = "", last_release_reason = "",
@@ -1513,6 +1513,7 @@ function force_release_block()
     G.reblock_release_at = 0
     G.reblock_press_at = 0
     G.hold_until = 0
+    G.last_contact_at = 0
     G.session_edge = 0
     G.refresh_at = 0
     G.refresh_used = false
@@ -1618,6 +1619,7 @@ do
                 end
                 block_release_at = 0
                 G.last_combat_at = now
+                G.last_contact_at = now
                 -- the guard was consumed: mark the window that just hit as done and
                 -- re-arm only the windows that are still ahead (Naginata phase 2 etc.)
                 local def_phase = 1
@@ -1666,6 +1668,7 @@ do
                     end
                 end
                 G.last_combat_at = now
+                G.last_contact_at = now
                 -- a regular block resolved this contact: stop refreshing this phase
                 for _, d in pairs(G.demands) do
                     if d.win_start <= now + 0.03 and d.win_end >= now - 0.02
@@ -1722,6 +1725,7 @@ do
             S.conns.guard_secbox = sb.OnClientEvent:Connect(function(attacker_name, amount, a3, a4, a5, effect)
                 local now = tick()
                 G.last_combat_at = now
+                G.last_contact_at = now
                 gtrace(fmt("SECBOX attacker=%s amount=%s effect=%s",
                     tostring(attacker_name), tostring(amount), tostring(effect)))
                 -- shaft hit resolved (perfect parry or blocked exhaustion hit): mark the
@@ -1753,6 +1757,7 @@ do
                     local now = tick()
                     G.last_guard_caught_at = now
                     G.last_combat_at = now
+                    G.last_contact_at = now
                     if now + 0.035 > G.hold_until then G.hold_until = now + 0.035 end
                     gtrace(fmt("GUARDCAUGHT seq=%s", tostring(counter)))
                 end
@@ -4645,7 +4650,7 @@ local function combat_tick()
             -- reach us inside its active window and the predicted contact time
             local gate_ok, t_contact
             if atk.ranged then
-                if ent_dist <= 24 then
+                if ent_dist <= 20 then
                     gate_ok = true
                     t_contact = t_win_start
                 else
@@ -4672,10 +4677,12 @@ local function combat_tick()
             end
 
             -- hold / release management while a guard is already up:
-            --  * contact soon (within the WHIFF-lock horizon): hold through its window
-            --  * another demand is already live (Naginata p2 / second attacker): hold
-            --  * far future contact with nothing else live: drop the stale guard now so
-            --    the next attack gets a fresh on-time press instead of a long stale hold
+            --  * a registered unmet demand already carries its own hold (guard_demand)
+            --  * just resolved a contact (block/catch): let the short post-block hold
+            --    expire and RELEASE. Never bridge it into the next M1 of a spam chain;
+            --    the next attack gets a fresh on-time press (real 0.18s deflect window)
+            --  * stale guard held from a feint / unresolved window: drop early when
+            --    WHIFF (0.4s) recovers before press_at, else hold through the follow-up
             if parry_ok and gate_ok and t_contact <= 1.50 then
                 S._guard_attack_active = now
                 if G.down or G.blocking then
@@ -4684,11 +4691,13 @@ local function combat_tick()
                         if not dd.contact and dd.win_end >= now - 0.02 then live_req = true; break end
                     end
                     local press_due_in = t_contact - lead_real
+                    local just_contact = (now - (G.last_contact_at or 0)) < 0.14
                     if not live_req and press_due_in > 0.44 then
                         -- WHIFF (0.4s) recovers before press_at: release now, press fresh at
                         -- press_at -> real 0.18s deflect window instead of a stale held block
                         if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
-                    elseif press_due_in <= 0.44 or live_req then
+                    elseif not live_req and not just_contact then
+                        -- feint / unresolved stale hold and follow-up too close to recover
                         local hold_need = now + t_win_end + GUARD_TAIL
                         if hold_need > G.hold_until then G.hold_until = hold_need end
                     end
@@ -6637,7 +6646,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.46 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.47 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8025,7 +8034,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.46 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.47 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8469,4 +8478,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.46 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.47 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
