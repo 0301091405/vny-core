@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.70
-    v5.70: module wrappers (fast_draw, no_fall_stun) read live config from any script reload; stale old-version wrappers neutralised, unsheathe animation speed restored when Faster Draw is turned off
+    VNY // REMNANT v5.72
+    v5.72: adaptive lead calibration from outcomes (regular block -> press later, hit after press -> press earlier, deflect decays bias), hitstun suppression shortened to 100ms, HUD version line shows active input path and lead compensation
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18â†’20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1694,6 +1694,8 @@ G = {
     focus_press_at = 0,
     cover_abort_at = 0,
     tap_key = nil,
+    frame_lead = 0.008, tick_dt = 0.016, tick_last = 0,
+    path_good = nil, path_lead_extra = 0,
     path = nil, touch_btn = nil,
     ic = nil,                     -- cached InputController module (native SetBlockHeld path)
 }
@@ -1788,6 +1790,24 @@ end
 
 local function guard_can_block()
     if not S.is_active() then return false end
+    local nowg = tick()
+    if (G.hit_until or 0) > nowg then return false end
+    -- never press block while our own attack/feint animation is playing
+    -- (HandleDefensePress would feint or silently refuse and rotate input paths)
+    local ch1 = LP.Character
+    if ch1 then
+        local hm = ch1:FindFirstChildOfClass("Humanoid")
+        local an = hm and hm:FindFirstChildOfClass("Animator")
+        if an then
+            local oka, trs = pcall(an.GetPlayingAnimationTracks, an)
+            if oka and type(trs) == "table" then
+                for _, tr in ipairs(trs) do
+                    local id = tr.Animation and tr.Animation.AnimationId
+                    if id and ATTACKS[id] and (tr.Speed or 1) > 0.01 then return false end
+                end
+            end
+        end
+    end
     if not WC then return true end
     -- detect a stale / isolated WeaponController module: its IsWeaponDrawn disagrees with
     -- the server-replicated @WeaponDrawn attribute -> do not let its CanBlock gate presses
@@ -2139,6 +2159,10 @@ do
                 end
                 S._last_deflect_phase = def_phase
                 S._last_deflect_phase_at = now
+                -- adaptive lead calibration: successful deflect gently relaxes the bias
+                if S.lead_bias and S.lead_bias ~= 0 then
+                    S.lead_bias = S.lead_bias * 0.92
+                end
                 -- release the synthetic key right away; costs nothing after a deflect
                 if G.down then _raw_release("deflect") end
                 -- failsafe: make sure the native InputController hold flag is cleared too
@@ -2168,6 +2192,18 @@ do
                 G.bi_at = now
                 G.bi_release = 0
                 G.bi_block_until = 0
+                -- regular block instead of deflect with a recent matching press = window expired
+                -- early (press too early) -> learn a small negative lead bias
+                local _early = false
+                for _, d in pairs(G.demands) do
+                    if d.pressed_at and d.pressed_at > 0 and (now - d.pressed_at) <= 0.55
+                        and (not d.char or not attacker_name or d.char.Name == attacker_name) then
+                        _early = true; break
+                    end
+                end
+                if _early then
+                    S.lead_bias = math.clamp((S.lead_bias or 0) - 0.015, -0.07, 0.07)
+                end
                 if type(endlag) == "table" then
                     if type(endlag.release) == "number" then
                         G.bi_release = now + math.max(0, endlag.release - sn)
@@ -2262,6 +2298,16 @@ do
                     -- guard through phase 2 - the blade phase gets its own fresh tap
                     if G.down then _raw_release("secbox_block") end
                     G.hold_until = now + 0.025
+                    local _early = false
+                    for _, d in pairs(G.demands) do
+                        if d.pressed_at and d.pressed_at > 0 and (now - d.pressed_at) <= 0.55
+                            and (not d.char or not attacker_name or d.char.Name == attacker_name) then
+                            _early = true; break
+                        end
+                    end
+                    if _early then
+                        S.lead_bias = math.clamp((S.lead_bias or 0) - 0.015, -0.07, 0.07)
+                    end
                 end
             end)
         end
@@ -2285,9 +2331,19 @@ do
                 local victim = type(info) == "table" and info.victim or nil
                 if victim ~= nil and victim ~= my then return end
                 local now = tick()
-                G.hit_until = now + 0.28
+                G.hit_until = now + 0.10
                 G.last_combat_at = now
                 G.last_contact_at = now
+                local _late = false
+                for _, d in pairs(G.demands) do
+                    if d.pressed_at and d.pressed_at > 0 and (now - d.pressed_at) <= 0.55
+                        and (not d.char or not attacker_name or d.char.Name == attacker_name) then
+                        _late = true; break
+                    end
+                end
+                if _late then
+                    S.lead_bias = math.clamp((S.lead_bias or 0) + 0.015, -0.07, 0.07)
+                end
                 if G.down then _raw_release("hit") end
                 -- a hit interrupts the swing that was being guarded: drop current-phase demands
                 for k, d in pairs(G.demands) do
@@ -2384,6 +2440,16 @@ function guard_tick(now)
         G.tap_key = nil
         G.cover_abort_at = 0
         return
+    end
+
+    -- estimate frame interval so press timing compensates frame quantization
+    if now > (G.tick_last or 0) + 0.001 then
+        local dtf = now - (G.tick_last or now)
+        if dtf > 0 and dtf < 0.12 then
+            G.tick_dt = dtf
+            G.frame_lead = math.min(0.030, dtf * 0.5)
+        end
+        G.tick_last = now
     end
 
     -- TAP-ONLY pulse release: let go of the key ~60ms after pressing; the game's
@@ -2490,8 +2556,16 @@ function guard_tick(now)
         G.refresh_done_for = nil
         -- remember which input path actually raised the guard; clear failure warning
         if G.path_used then
+            G.path_good = G.path_used
             for idx, p in ipairs(G.path_order) do
                 if p == G.path_used then G.path_start = idx; break end
+            end
+            -- native IC and InputDispatcher start the guard synchronously; VIM/evt/mob
+            -- events land one frame later -> press that much earlier to center the window
+            if G.path_used == "ic" or G.path_used == "disp" then
+                G.path_lead_extra = 0
+            else
+                G.path_lead_extra = 0.018
             end
         end
         G.input_ok_at = now
@@ -2517,8 +2591,10 @@ function guard_tick(now)
     -- when WeaponController.CanBlock() is true; otherwise it silently ignores the press with
     -- no DefenseRejected remote). Detect it, retract optimistic coverage, release the key
     -- and let the demand retry once the game allows blocking again.
+    local _unconf_wait = 0.045
+    if G.path_used and G.path_used == G.path_good then _unconf_wait = 0.085 end
     if G.down and not blocking and G.press_unconfirmed_since > 0
-        and (now - G.press_unconfirmed_since) >= 0.045 then
+        and (now - G.press_unconfirmed_since) >= _unconf_wait then
         local since = G.press_unconfirmed_since
         for _, d in pairs(G.demands) do
             if d.covered and not d.contact and d.pressed_at and d.pressed_at >= since - 0.03 then
@@ -2537,10 +2613,12 @@ function guard_tick(now)
                 G.fail_path = failed
                 G.fail_path_streak = 1
             end
-            if G.fail_path_streak >= 2 then
+            local _rot_limit = (failed == G.path_good and G.path_good ~= nil) and 4 or 2
+            if G.fail_path_streak >= _rot_limit then
                 for idx, p in ipairs(G.path_order) do
                     if p == failed then G.path_start = (idx % #G.path_order) + 1; break end
                 end
+                if failed == G.path_good then G.path_good = nil; G.path_lead_extra = 0 end
                 G.fail_path = nil
                 G.fail_path_streak = 0
             end
@@ -2768,8 +2846,9 @@ function guard_tick(now)
         end
     end
 
-    -- fresh raise for the next due window (guard is down)
-    if next_due and now >= next_due.press_at and not blocking
+    -- fresh raise for the next due window (guard is down); half-frame lookahead
+    -- compensates frame quantization so low-FPS clients don't press a full frame late
+    if next_due and (now + (G.frame_lead or 0)) >= next_due.press_at and not blocking
         and G.reblock_release_at == 0 and G.reblock_press_at == 0
         and now >= G.rejected_until then
         local ok, dot, spin = guard_aim_ok(next_due, now)
@@ -2780,7 +2859,7 @@ function guard_tick(now)
             local pressed = press_block("demand:" .. tostring(next_due.label))
             if pressed then
                 for _, d in pairs(G.demands) do
-                    if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.03
+                    if not d.covered and d.win_end >= now - 0.02 and d.press_at <= now + 0.045
                         and ((not d.force_fresh) or d.key == next_due.key) then
                         d.covered = true
                         d.pressed_at = now
@@ -5540,7 +5619,7 @@ local function combat_tick()
                         local om_s = 0
                         if lp then
                             local dtl = now - lp.t
-                            if dtl > 0.004 and dtl < 0.12 then
+                            if dtl > 0.004 and dtl < 0.22 then
                                 -- signed yaw rate around world up (rad/s), smoothed
                                 local cross_y = lp.z * lv.X - lp.x * lv.Z
                                 local dot_y = lp.x * lv.X + lp.z * lv.Z
@@ -5643,7 +5722,7 @@ local function combat_tick()
             -- before predicted contact (Data Ping is RTT)
             local ping_raw = S._ping_s or 0
             local ping_s = S._ping_lead_s or ping_raw  -- decaying ping peak: no late press on a spike
-            local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
+            local lead_real = math.min(PARRY_LEAD + ping_s + (G.path_lead_extra or 0) + (S.lead_bias or 0), PARRY_LEAD_MAX)
             local fcl = S.feint_commit_lead or 0.18
             local feint_safe_lead = fcl - 0.015
             if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
@@ -5765,7 +5844,7 @@ local function combat_tick()
             --   contact; Data Ping is RTT, so press local = contact_local - RTT - PARRY_LEAD.
             local ping_raw = S._ping_s or 0
             local ping_s = S._ping_lead_s or ping_raw  -- decaying ping peak: no late press on a spike
-            local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
+            local lead_real = math.min(PARRY_LEAD + ping_s + (G.path_lead_extra or 0) + (S.lead_bias or 0), PARRY_LEAD_MAX)
             local fcl = S.feint_commit_lead or 0.18
             local feint_safe_lead = fcl - 0.015
             if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
@@ -7708,7 +7787,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.70 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.72 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -9096,7 +9175,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.70 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.72 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9454,8 +9533,14 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.70</font>'
-                plain[#plain + 1] = "VNY v5.70"
+                local _pv = G and G.path_good
+                local _pinfo = ""
+                if _pv then
+                    _pinfo = string.format(" · %s %+.0f/%+.0fms", tostring(_pv), (G.path_lead_extra or 0) * 1000, (S.lead_bias or 0) * 1000)
+                end
+                local _vline = "VNY v5.72" .. _pinfo
+                lines[#lines + 1] = '<font color="#8a8f98">' .. _vline .. '</font>'
+                plain[#plain + 1] = _vline
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9560,4 +9645,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.70 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.72 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
