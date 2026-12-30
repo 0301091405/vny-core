@@ -16,6 +16,7 @@ function chooseTarget(rawUrl) {
     if (path === '/l' || path === '/a' || path === '/h' || path === '/dump' || path === '/dashboard') {
         return { port: REMNANT_PORT, path: rawUrl };
     }
+    if (path === '/app.js' || path === '/app.css') return { port: REMNANT_PORT, path: rawUrl };
     if (path.startsWith('/auth/')) return { port: REMNANT_PORT, path: rawUrl };
     if (REMNANT_ADMIN.test(path)) return { port: REMNANT_PORT, path: rawUrl };
     return { port: TOOLS_PORT, path: rawUrl };

@@ -1,0 +1,5 @@
+node_modules/
+remnant/node_modules/
+remnant/data/
+*.log
+.DS_Store

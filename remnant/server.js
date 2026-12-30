@@ -6,10 +6,16 @@ const { gzipSync, gunzipSync } = require('zlib');
 
 const app = express();
 app.disable('x-powered-by'); // don't reveal Express
-app.use(express.json({ limit: '50kb' }));
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '64kb' }));
 // ============================================================
 //  SECURITY LAYER 1: Global middleware — every request passes here
 // ============================================================
+const VERSION = '2.0';
+const ADMIN_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://cdn.discordapp.com https://thumbnails.roblox.com https://tr.rbxcdn.com https://*.rbxcdn.com data:; connect-src 'self' https://thumbnails.roblox.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const LOGIN_CSP = "default-src 'none'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+
 app.use((req, res, next) => {
     // --- path normalization & dashboard file blocking ---
     let decoded;
@@ -17,27 +23,37 @@ app.use((req, res, next) => {
     // block ANY request with "dashboard" in path that isn't the exact /dashboard route
     if (decoded !== '/dashboard' && decoded.includes('dashboard')) return res.status(404).end();
     // block path traversal attempts
-    if (decoded.includes('..') || decoded.includes('%2e') || decoded.includes('\\')) return res.status(400).end();
+    if (decoded.includes('..') || decoded.includes('%2e') || decoded.includes('\\') || decoded.includes('\0')) return res.status(400).end();
+    // block access to dotfiles / server modules through static middleware
+    if (decoded.startsWith('/.')) return res.status(404).end();
 
     // --- security headers on ALL responses ---
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-XSS-Protection', '0');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 
-    // --- CSP for admin pages (allows unsafe-inline for dashboard scripts/styles) ---
+    // never cache admin pages / auth / api responses
     if (req.path.startsWith('/dashboard') || req.path.startsWith('/auth/') || req.path.startsWith('/api/admin')) {
-        res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https://thumbnails.roblox.com https://cdn.discordapp.com data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
-        // prevent caching of admin pages
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
     }
+    if (req.path.startsWith('/api/admin')) res.setHeader('Content-Security-Policy', API_CSP);
     next();
 });
-app.use(express.static(path.join(__dirname, 'public')));
+// static assets: public/.keep + app.js + app.css only (never server files)
+app.use(express.static(path.join(__dirname, 'public'), {
+    dotfiles: 'ignore',
+    etag: true,
+    index: false,
+    maxAge: '5m',
+    setHeaders(res) { res.setHeader('X-Content-Type-Options', 'nosniff'); }
+}));
 
 // --- config ---
 const PORT = process.env.PORT || 3000;
@@ -53,21 +69,37 @@ const DISCORD_REDIRECT = `${SERVER_URL}/auth/discord/callback`;
 const OAUTH_RELAY_URL = (process.env.OAUTH_RELAY_URL || '').trim();
 const OAUTH_RELAY_SECRET = (process.env.OAUTH_RELAY_SECRET || '').trim();
 const OAUTH_ME_RELAY_URL = (process.env.OAUTH_ME_RELAY_URL || OAUTH_RELAY_URL.replace(/\/oauth\/token\/?$/, '/oauth/me')).trim();
-const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, ip, ua }
+const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, last_seen, ip, ua, id }
 const OAUTH_STATE_TTL = 10 * 60 * 1000; // 10 min — state is HMAC-signed, never kept in memory
-const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours (was 7 days)
-const MAX_ADMIN_SESSIONS = 2; // max concurrent sessions per admin
+const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours absolute
+const MAX_ADMIN_SESSIONS = 3; // max concurrent sessions per admin
+
+function tokenId(token) { return crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 12); }
+function safeEqual(a, b) {
+    const ba = Buffer.from(String(a || '')); const bb = Buffer.from(String(b || ''));
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
 
 // encrypt/decrypt session tokens for db persistence
 // key derived from discord client secret (in env vars, never in repo)
+// new records use AES-256-GCM; legacy CBC records still decrypt for migration
 let _sessKeyBuf = null;
 function _sessKey() { if (!_sessKeyBuf) _sessKeyBuf = crypto.createHash('sha256').update(DISCORD_CLIENT_SECRET || 'fallback').digest(); return _sessKeyBuf; }
 function encryptToken(token) {
-    const iv = crypto.randomBytes(16);
-    const cipher = crypto.createCipheriv('aes-256-cbc', _sessKey(), iv);
-    return iv.toString('hex') + ':' + cipher.update(token, 'utf8', 'hex') + cipher.final('hex');
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', _sessKey(), iv);
+    const enc = Buffer.concat([cipher.update(String(token), 'utf8'), cipher.final()]);
+    return 'gcm:' + iv.toString('hex') + ':' + cipher.getAuthTag().toString('hex') + ':' + enc.toString('hex');
 }
 function decryptToken(enc) {
+    if (typeof enc !== 'string') throw new Error('bad token_enc');
+    if (enc.startsWith('gcm:')) {
+        const parts = enc.split(':');
+        if (parts.length !== 4) throw new Error('bad token_enc');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', _sessKey(), Buffer.from(parts[1], 'hex'));
+        decipher.setAuthTag(Buffer.from(parts[2], 'hex'));
+        return decipher.update(parts[3], 'hex', 'utf8') + decipher.final('utf8');
+    }
     const [ivHex, data] = enc.split(':');
     const decipher = crypto.createDecipheriv('aes-256-cbc', _sessKey(), Buffer.from(ivHex, 'hex'));
     return decipher.update(data, 'hex', 'utf8') + decipher.final('utf8');
@@ -80,11 +112,15 @@ function loadAdminSessions() {
         const now = Date.now();
         let restored = 0;
         for (const s of (db.admin_sessions || [])) {
-            if (now - s.created > ADMIN_SESSION_TTL) continue; // expired
+            if (!s || now - (s.created || 0) > ADMIN_SESSION_TTL) continue; // expired
             if (s.token_enc) {
                 try {
                     const token = decryptToken(s.token_enc);
-                    adminSessions.set(token, { discord_id: s.discord_id, discord_name: s.discord_name, avatar: s.avatar, created: s.created, ip: s.ip });
+                    adminSessions.set(token, {
+                        discord_id: s.discord_id, discord_name: s.discord_name, avatar: s.avatar,
+                        created: s.created, last_seen: s.last_seen || s.created, ip: s.ip || '', ua: s.ua || '',
+                        id: tokenId(token)
+                    });
                     restored++;
                 } catch { /* decryption failed — key changed, skip */ }
             }
@@ -98,7 +134,12 @@ function saveAdminSessions() {
         const db = loadDB();
         db.admin_sessions = [];
         for (const [token, sess] of adminSessions) {
-            db.admin_sessions.push({ token_enc: encryptToken(token), token_prefix: token.slice(0, 8), ...sess });
+            db.admin_sessions.push({
+                token_enc: encryptToken(token), token_prefix: token.slice(0, 8),
+                id: sess.id || tokenId(token),
+                discord_id: sess.discord_id, discord_name: sess.discord_name, avatar: sess.avatar,
+                created: sess.created, last_seen: sess.last_seen || sess.created, ip: sess.ip, ua: sess.ua || ''
+            });
         }
         saveDB(db);
     } catch {}
@@ -108,6 +149,7 @@ const authAttempts = new Map();  // ip -> { count, resetAt }
 function checkAuthRate(req) {
     const ip = getClientIP(req);
     const now = Date.now();
+    if (authAttempts.size > 50000) authAttempts.delete(authAttempts.keys().next().value);
     let entry = authAttempts.get(ip);
     if (!entry || now > entry.resetAt) {
         entry = { count: 0, resetAt: now + 300000 };
@@ -147,6 +189,7 @@ const oauthAttempts = new Map(); // ip -> { count, resetAt }
 function checkOAuthRate(req) {
     const ip = getClientIP(req);
     const now = Date.now();
+    if (oauthAttempts.size > 50000) oauthAttempts.delete(oauthAttempts.keys().next().value);
     let entry = oauthAttempts.get(ip);
     if (!entry || now > entry.resetAt) {
         entry = { count: 0, resetAt: now + 300000 };
@@ -326,22 +369,31 @@ let _last_sync_at = 0;     // timestamp of last successful Supabase/GitHub sync 
 let _last_sync_error_at = 0;
 
 let _dbCache = null;
+function normalizeDb(db) {
+    if (!db || typeof db !== 'object' || Array.isArray(db)) db = {};
+    for (const k of ['keys', 'sessions', 'bans', 'log', 'users', 'admins', 'dumps', 'admin_sessions']) {
+        if (!Array.isArray(db[k])) db[k] = [];
+    }
+    return db;
+}
 function loadDB() {
     if (_dbCache) return _dbCache;
     try {
-        _dbCache = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-        if (!_dbCache.users) _dbCache.users = [];
+        _dbCache = normalizeDb(JSON.parse(fs.readFileSync(DB_PATH, 'utf8')));
         return _dbCache;
     } catch {
-        _dbCache = { keys: [], sessions: [], bans: [], log: [], users: [] };
+        _dbCache = normalizeDb({});
         return _dbCache;
     }
 }
 
 function saveDB(db) {
-    _dbCache = db;
+    _dbCache = normalizeDb(db);
     fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+    // atomic-ish write: temp file then rename so a crash mid-write cannot corrupt db.json
+    const tmp = DB_PATH + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(_dbCache));
+    fs.renameSync(tmp, DB_PATH);
     _db_dirty = true;
     _db_rev++;
 }
@@ -362,7 +414,7 @@ async function ghLoad() {
             // found on main — will migrate to data branch on next save
             const fallbackData = await resFallback.json();
             const fallbackContent = Buffer.from(fallbackData.content, 'base64').toString('utf8');
-            const db = JSON.parse(fallbackContent);
+            const db = normalizeDb(JSON.parse(fallbackContent));
             _gh_sha = null; // force create on data branch
             _db_dirty = true; // trigger save to data branch
             console.log('[db] migrating db from main to data branch');
@@ -379,7 +431,7 @@ async function ghLoad() {
         }
         const data = await res.json();
         const content = Buffer.from(data.content, 'base64').toString('utf8');
-        const db = JSON.parse(content);
+        const db = normalizeDb(JSON.parse(content));
         _gh_sha = data.sha;
         // restore sessions: keep recently active ones (instead of clearing all)
         const _now = Date.now();
@@ -516,6 +568,7 @@ async function ghSave() {
 
 // Restore a loaded DB object (shared by Supabase Storage path).
 function applyLoadedDb(db, sourceLabel) {
+    db = normalizeDb(db);
     const _now = Date.now();
     db.sessions = (db.sessions || []).filter(s => {
         if (!s.last_hb) return false;
@@ -630,13 +683,61 @@ function genToken() {
     return crypto.randomBytes(32).toString('hex');
 }
 
-function sanitize(s) { return typeof s === 'string' ? s.replace(/[<>"'&]/g, c => ({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c])) : s; }
+// --- validation / shared helpers for API + script endpoints ---
+function cleanStr(v, max = 200) {
+    if (typeof v !== 'string') return '';
+    return v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max);
+}
+function asInt(v, def = 0, min = -Infinity, max = Infinity) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+function jsonBody(req) {
+    const b = req.body;
+    return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+}
+// explicit `shared` flag wins; legacy note keywords keep working
+function isSharedKey(entry) {
+    if (!entry) return false;
+    if (entry.shared === true) return true;
+    if (entry.shared === false) return false;
+    return /shared|public|owner/i.test(String(entry.note || ''));
+}
+function isKeyExpired(entry, now = Date.now()) {
+    return Boolean(entry && entry.expires_at && new Date(entry.expires_at).getTime() < now);
+}
+function isDevKey(entry) {
+    return Boolean(entry && /\bdev\b/i.test(String(entry.note || '')));
+}
+function adminName(req) {
+    return (req.adminUser && req.adminUser.discord_name) || 'admin';
+}
+function audit(req, db, action, detail, meta) {
+    addLog(db, action, detail, Object.assign({}, meta || {}, {
+        admin: adminName(req),
+        admin_id: (req.adminUser && req.adminUser.discord_id) || '',
+        admin_ip: getClientIP(req)
+    }));
+}
+
+// strip control chars and cap length — escaping happens in the UI layer, never store HTML entities
+function sanitize(s, max = 400) {
+    if (typeof s !== 'string') return s;
+    return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max);
+}
+// reject prototype-polluting keys when copying user-supplied objects
+const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function safeKeys(obj) {
+    return obj && typeof obj === 'object' ? Object.keys(obj).filter(k => !BLOCKED_KEYS.has(k)) : [];
+}
 function addLog(db, action, detail, meta) {
-    const entry = { action: sanitize(action), detail: sanitize(detail), at: new Date().toISOString() };
-    if (meta) {
+    const entry = { action: sanitize(action, 80), detail: sanitize(detail, 500), at: new Date().toISOString() };
+    if (meta && typeof meta === 'object') {
         const cleanMeta = {};
-        for (const [k, v] of Object.entries(meta)) {
-            cleanMeta[k] = typeof v === 'string' ? sanitize(v) : v;
+        for (const k of safeKeys(meta)) {
+            const v = meta[k];
+            cleanMeta[k] = typeof v === 'string' ? sanitize(v, 300) : (typeof v === 'number' || typeof v === 'boolean' ? v : null);
         }
         entry.meta = cleanMeta;
     }
@@ -650,13 +751,38 @@ function parseCookies(req) {
     const obj = {};
     str.split(';').forEach(c => {
         const [k, ...v] = c.trim().split('=');
-        if (k) obj[k] = decodeURIComponent(v.join('='));
+        if (!k) return;
+        const name = k.trim();
+        if (BLOCKED_KEYS.has(name)) return;
+        try { obj[name] = decodeURIComponent(v.join('=')); } catch { obj[name] = v.join('='); }
     });
     return obj;
 }
 
 // --- admin auth middleware (discord session only) ---
-function getClientIP(req) { return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip; }
+function normalizeIp(ip) { return String(ip || '').replace(/^::ffff:/, '').trim(); }
+function getClientIP(req) {
+    // trust the right-most hop (set by the edge proxy); client-supplied left entries are spoofable
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+        const parts = xff.split(',').map(s => s.trim()).filter(Boolean);
+        if (parts.length) return normalizeIp(parts[parts.length - 1]);
+    }
+    return normalizeIp((req.socket && req.socket.remoteAddress) || req.ip || '');
+}
+function serverHost() {
+    try { return new URL(SERVER_URL).host; } catch { return ''; }
+}
+function checkSameOrigin(req) {
+    const origin = req.headers['origin'];
+    if (!origin) return true; // non-browser or same-origin GET; CSRF header still required for writes
+    try {
+        const o = new URL(origin);
+        const expected = serverHost();
+        const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+        return (expected && o.host === expected) || (forwardedHost && o.host === forwardedHost);
+    } catch { return false; }
+}
 // subnet comparison — allows cloudflare/render proxy IP rotation within same network
 function sameNetwork(ip1, ip2) {
     if (!ip1 || !ip2) return ip1 === ip2;
@@ -669,33 +795,36 @@ function sameNetwork(ip1, ip2) {
 function adminAuth(req, res, next) {
     const cookies = parseCookies(req);
     const sessToken = cookies.vny_session;
-    if (sessToken && adminSessions.has(sessToken)) {
+    if (sessToken && typeof sessToken === 'string' && adminSessions.has(sessToken)) {
         const sess = adminSessions.get(sessToken);
         const ip = getClientIP(req);
-        // check TTL (8 hours)
-        if (Date.now() - sess.created > ADMIN_SESSION_TTL) {
+        // check absolute TTL (8 hours)
+        if (!sess.created || Date.now() - sess.created > ADMIN_SESSION_TTL) {
             adminSessions.delete(sessToken);
             saveAdminSessions();
             // fall through to "no valid session" below
         } else {
-            // IP audit — log network changes but don't kill session
-            // cloudflare/render proxies rotate IPs across datacenters, binding breaks sessions
-            // security: HttpOnly+Secure+SameSite cookie, CSRF tokens, Discord OAuth whitelist
-            if (sess.ip && sess.ip !== ip) {
-                if (!sameNetwork(sess.ip, ip)) {
-                    console.log(`[auth] IP network change: ${sess.ip} -> ${ip} (${sess.discord_name})`);
-                }
-                sess.ip = ip;
+            // IP audit — log network changes but don't kill session (proxies rotate egress IPs)
+            if (sess.ip && ip && sess.ip !== ip && !sameNetwork(sess.ip, ip)) {
+                console.log(`[auth] IP network change: ${sess.ip} -> ${ip} (${sess.discord_name})`);
             }
-            // CSRF check for POST requests
-            if (req.method === 'POST') {
+            if (ip) sess.ip = ip;
+            sess.last_seen = Date.now();
+            // CSRF: custom header + same-origin check on every state-changing request
+            const isWrite = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+            if (isWrite) {
+                if (!checkSameOrigin(req)) {
+                    console.log(`[auth] cross-origin write blocked on ${req.path} from ${ip}`);
+                    return res.status(403).json({ error: 'origin' });
+                }
                 const csrfHeader = req.headers['x-csrf-token'];
-                if (!csrfHeader || hashToken(sessToken) !== csrfHeader) {
+                if (!csrfHeader || !safeEqual(hashToken(sessToken), String(csrfHeader))) {
                     console.log(`[auth] CSRF check failed on ${req.path} from ${ip}`);
                     return res.status(403).json({ error: 'csrf' });
                 }
             }
             req.adminUser = sess;
+            req.adminToken = sessToken;
             return next();
         }
     }
@@ -721,23 +850,16 @@ function loginErrorText(req) {
 
 app.get('/auth/login', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', LOGIN_CSP);
     if (DISCORD_CLIENT_ID) {
         const errText = loginErrorText(req);
         const errHtml = errText ? `<div class="err">${errText.replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]))}</div>` : '';
-        // minimal login page — no branding, no product name, nothing revealing
-        res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>login</title>
-<style>*{margin:0;padding:0;box-sizing:border-box}body{background:#0a0a0a;color:#e0e0e0;font-family:'SF Mono','Cascadia Code','Consolas',monospace;display:flex;align-items:center;justify-content:center;min-height:100vh}
-.card{background:#111;border:1px solid #1c1c1c;border-radius:12px;padding:40px;text-align:center;max-width:380px;width:90%}
-.sub{font-size:11px;color:#555;margin-bottom:32px}
-.err{font-size:12px;color:#ef4444;margin-bottom:22px;line-height:1.5;word-break:break-word}
-.btn{display:inline-flex;align-items:center;gap:10px;background:#5865F2;color:#fff;border:none;padding:12px 28px;border-radius:8px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;transition:all .15s}
-.btn:hover{background:#4752C4;transform:translateY(-1px)}
-.btn svg{width:20px;height:20px}
-</style></head><body>
-<div class="card">
-<div class="sub">authentication required</div>
+        res.send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>login</title>
+<link rel="stylesheet" href="/app.css"></head><body class="login-body">
+<div class="login-card">
+<div class="login-sub">authentication required</div>
 ${errHtml}
-<a class="btn" href="/auth/discord"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z"/></svg>continue</a>
+<a class="login-btn" href="/auth/discord"><svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z"/></svg>continue</a>
 </div></body></html>`);
     } else {
         res.status(404).end();
@@ -802,12 +924,15 @@ app.get('/auth/discord/callback', async (req, res) => {
         const user = profile.user;
         console.log(`[auth] profile fetch ok: via=${profile.via} direct_status=${profile.directStatus} user=${user.username}`);
 
-        // check if authorized
-        if (!DISCORD_ADMIN_IDS.includes(user.id)) {
+        // check if authorized (env allowlist + runtime admin list stored in db)
+        const db = loadDB();
+        const dbAdmins = Array.isArray(db.admins) ? db.admins : [];
+        if (!DISCORD_ADMIN_IDS.includes(user.id) && !dbAdmins.includes(String(user.id))) {
             console.log(`[auth] REJECTED: ${user.username} (${user.id}) — not in admin list`);
-            const db = loadDB();
             addLog(db, 'security_alert', `unauthorized discord login attempt`, { discord_id: user.id, discord_name: user.username, ip: getClientIP(req) });
             saveDB(db);
+            // clear any existing session cookie on denial
+            res.setHeader('Set-Cookie', `vny_session=; HttpOnly; Path=/; Max-Age=0${SERVER_URL.startsWith('https') ? '; Secure' : ''}; SameSite=Lax`);
             return res.status(403).send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>denied</title>
 <style>body{background:#0a0a0a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;font-size:14px;text-align:center;line-height:1.8}</style></head>
 <body>access denied<br><span style="color:#777">account ${String(user.username || '').replace(/[<>&"]/g, '')} (${String(user.id).replace(/[^0-9]/g, '')}) is not on the admin list</span></body></html>`);
@@ -824,20 +949,22 @@ app.get('/auth/discord/callback', async (req, res) => {
             adminSessions.delete(oldest.tok);
         }
 
-        // create session (IP-bound)
+        // create session
         const sessToken = crypto.randomBytes(48).toString('hex');
         const clientIP = getClientIP(req);
+        const nowMs = Date.now();
         adminSessions.set(sessToken, {
             discord_id: user.id,
             discord_name: user.username,
             avatar: user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : null,
-            created: Date.now(),
+            created: nowMs,
+            last_seen: nowMs,
             ip: clientIP,
-            ua: (req.headers['user-agent'] || '').slice(0, 100),
+            ua: (req.headers['user-agent'] || '').slice(0, 160),
+            id: tokenId(sessToken),
         });
 
-        const db = loadDB();
-        addLog(db, 'admin_login', `discord: ${user.username} (${user.id})`);
+        addLog(db, 'admin_login', `discord: ${user.username} (${user.id})`, { ip: clientIP });
         saveDB(db);
         saveAdminSessions(); // persist session across restarts
 
@@ -854,12 +981,20 @@ app.get('/auth/discord/callback', async (req, res) => {
 });
 
 app.get('/auth/logout', (req, res) => {
+    // block cross-site forced logout (link on another site), same-origin/navigation only
+    const site = String(req.headers['sec-fetch-site'] || '');
+    if (site && site !== 'same-origin' && site !== 'none') return res.redirect('/dashboard');
     const cookies = parseCookies(req);
-    if (cookies.vny_session) {
-        adminSessions.delete(cookies.vny_session);
+    const tok = cookies.vny_session;
+    if (tok && adminSessions.has(tok)) {
+        const sess = adminSessions.get(tok);
+        adminSessions.delete(tok);
         saveAdminSessions();
+        const db = loadDB();
+        addLog(db, 'admin_logout', `discord: ${sess.discord_name} (${sess.discord_id})`, { ip: getClientIP(req) });
+        saveDB(db);
     }
-    res.setHeader('Set-Cookie', 'vny_session=; HttpOnly; Path=/; Max-Age=0');
+    res.setHeader('Set-Cookie', `vny_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax${SERVER_URL.startsWith('https') ? '; Secure' : ''}`);
     res.redirect('/auth/login');
 });
 
@@ -1152,16 +1287,23 @@ end`;
 // NOTE: /l is fetched on every script execution, so it must NOT burn the
 // 10-attempts/5min auth budget — a dedicated, wider loader limit guards spam.
 const loaderHits = new Map(); // ip -> { count, resetAt }
+const loaderLogged = new Map(); // ip -> last log ms — keeps log spam + disk writes bounded
 app.get('/l', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const ip = getClientIP(req);
     const _now = Date.now();
     let _lh = loaderHits.get(ip);
     if (!_lh || _now > _lh.resetAt) { _lh = { count: 0, resetAt: _now + 300000 }; loaderHits.set(ip, _lh); }
     _lh.count++;
     if (_lh.count > 120) return res.status(429).send('-- rate limited');
-    const ua = req.headers['user-agent'] || '';
-    // log loader hits (skip self-ping and uptimerobot)
-    if (!ua.includes('UptimeRobot') && !ua.includes('node')) {
+    const ua = String(req.headers['user-agent'] || '').slice(0, 120);
+    // log loader hits at most once per 10 min per IP (skip self-ping and uptime monitors)
+    if (!ua.includes('UptimeRobot') && !ua.includes('node') && _now - (loaderLogged.get(ip) || 0) > 600000) {
+        loaderLogged.set(ip, _now);
+        if (loaderLogged.size > 5000) { // bound map
+            const cut = _now - 3600000;
+            for (const [k, v] of loaderLogged) if (v < cut) loaderLogged.delete(k);
+        }
         const db = loadDB();
         addLog(db, 'loader_hit', `${ip}`, { ua: ua.slice(0, 80) });
         saveDB(db);
@@ -1635,11 +1777,17 @@ app.post('/a', (req, res) => {
         setTimeout(() => res.status(status).json(body), delay);
     };
     if (!checkAuthRate(req)) return _sendResponse(429, { error: 'too many attempts' });
-    const { k, h, p: rawP, u, e: rawE, pi, j, d } = req.body;
+    const body = jsonBody(req);
+    const k = cleanStr(body.k, 80);
+    const h = cleanStr(body.h, 128);
     if (!k || !h) return _sendResponse(400, { error: 'bad request' });
-    // sanitize user-controlled strings (player name, executor)
-    const p = typeof rawP === 'string' ? rawP.slice(0, 50) : '';
-    const e = typeof rawE === 'string' ? rawE.slice(0, 50) : '';
+    // sanitize user-controlled strings (player name, executor, ids)
+    const p = cleanStr(body.p, 50);
+    const e = cleanStr(body.e, 50);
+    const uid = (typeof body.u === 'number' || typeof body.u === 'string') ? String(body.u).slice(0, 20) : null;
+    const pi = (typeof body.pi === 'number' || typeof body.pi === 'string') ? String(body.pi).slice(0, 32) : null;
+    const j = typeof body.j === 'string' ? body.j.slice(0, 64) : null;
+    const d = body.d === 'mobile' ? 'mobile' : (body.d === 'pc' ? 'pc' : 'unknown');
 
     const db = loadDB();
 
@@ -1660,16 +1808,15 @@ app.post('/a', (req, res) => {
     }
 
     // expiry
-    if (entry.expires_at && new Date(entry.expires_at) < new Date()) {
+    if (isKeyExpired(entry)) {
         addLog(db, 'expired', p, { key: k });
         saveDB(db);
         return _sendResponse(401, { error: 'denied' });
     }
 
     // hwid lock: first use binds, subsequent must match
-    // skip hwid lock for keys marked as shared (note contains 'shared' or 'public')
-    const isShared = (entry.note || '').match(/shared|public|owner/i);
-    if (!isShared) {
+    // skip hwid lock for keys marked as shared/public/owner (explicit `shared` flag or legacy note keyword)
+    if (!isSharedKey(entry)) {
         if (entry.hwid && entry.hwid !== h) {
             addLog(db, 'hwid_mismatch', `${p} wrong hwid`, { key: k, hwid: h, expected: entry.hwid });
             saveDB(db);
@@ -1683,29 +1830,39 @@ app.post('/a', (req, res) => {
 
     // update info
     entry.last_player = p;
-    entry.last_user_id = u;
+    entry.last_user_id = uid;
     entry.last_executor = e;
     entry.last_seen = new Date().toISOString();
     entry.total_loads = (entry.total_loads || 0) + 1;
 
-    // create session
+    // create session — drop stale entries and cap duplicates for the same key+hwid
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    db.sessions = db.sessions.filter(s => {
+        if (!s || !s.last_hb) return false;
+        if (nowMs - new Date(s.last_hb).getTime() > SESSION_CLEANUP * 1000) return false;
+        if (s.key === k && s.hwid === h) return false; // replaced by the new token below
+        return true;
+    });
+    if (db.sessions.length > 4000) db.sessions = db.sessions.slice(-4000);
     const token = genToken();
     db.sessions.push({
         token, key: k, hwid: h,
-        player: p, user_id: u, executor: e,
-        device: d || 'unknown',
+        player: p, user_id: uid, executor: e,
+        device: d,
         place_id: pi, job_id: j,
-        started: new Date().toISOString(),
-        last_hb: new Date().toISOString(),
+        started: nowIso,
+        last_hb: nowIso,
         uptime: 0,
+        hb_count: 0,
     });
 
     // track unique players in db.users (by user_id)
     if (!db.users) db.users = [];
-    if (u) {
-        let usr = db.users.find(x => x.user_id === u);
+    if (uid) {
+        let usr = db.users.find(x => x.user_id === uid);
         if (!usr) {
-            usr = { user_id: u, player: p, hwid: h, key: k, executor: e, device: d || 'unknown', first_seen: new Date().toISOString(), last_seen: null, total_loads: 0, total_play_time: 0, place_id: pi, job_id: j };
+            usr = { user_id: uid, player: p, hwid: h, key: k, executor: e, device: d, first_seen: nowIso, last_seen: null, total_loads: 0, total_play_time: 0, place_id: pi, job_id: j };
             db.users.push(usr);
         }
         usr.player = p;
@@ -1721,15 +1878,15 @@ app.post('/a', (req, res) => {
     }
 
     const ip = getClientIP(req);
-    addLog(db, 'auth', `${p} loaded (${e})`, { key: k.slice(0, 12), hwid: (h || '').slice(0, 12), user_id: u, place_id: pi, ip });
+    addLog(db, 'auth', `${p} loaded (${e})`, { key: k.slice(0, 12), hwid: (h || '').slice(0, 12), user_id: uid, place_id: pi, ip });
     saveDB(db);
 
     try {
         // dev build access: key note contains 'dev' OR key is owner/admin-only
         // use query param ?dev=1 with owner key to get dev build on demand
-        const isOwnerKey = (entry.note || '').match(/owner/i);
-        const hasDevNote = (entry.note || '').match(/\bdev\b/i);
-        const devRequested = req.query.dev === '1' || req.body.dev === '1';
+        const isOwnerKey = /owner/i.test(String(entry.note || '')) || entry.owner === true;
+        const hasDevNote = isDevKey(entry);
+        const devRequested = req.query.dev === '1' || body.dev === '1';
         const isDev = hasDevNote || (isOwnerKey && devRequested);
         const scriptFile = isDev ? 'remnant-dev.lua' : 'remnant.lua';
         const raw = fs.readFileSync(path.join(__dirname, scriptFile), 'utf8');
@@ -1743,8 +1900,18 @@ app.post('/a', (req, res) => {
 
 // POST /h — heartbeat (online tracking + real-time ban + play time)
 app.post('/h', (req, res) => {
-    const { t, k, h, p, u: uid, pi, j, d, up } = req.body;
-    if (!t) return res.status(400).end();
+    res.setHeader('Cache-Control', 'no-store');
+    const body = jsonBody(req);
+    const t = cleanStr(body.t, 128);
+    const k = cleanStr(body.k, 80);
+    const h = cleanStr(body.h, 128);
+    const p = cleanStr(body.p, 50);
+    const uid = (typeof body.u === 'number' || typeof body.u === 'string') ? String(body.u).slice(0, 20) : null;
+    const pi = (typeof body.pi === 'number' || typeof body.pi === 'string') ? String(body.pi).slice(0, 32) : null;
+    const j = typeof body.j === 'string' ? body.j.slice(0, 64) : null;
+    const d = body.d === 'mobile' ? 'mobile' : (body.d === 'pc' ? 'pc' : '');
+    const up = asInt(body.up, 0, 0, 864000);
+    if (!t || !/^[a-f0-9]{16,128}$/i.test(t)) return res.status(400).end();
 
     const db = loadDB();
     let session = db.sessions.find(s => s.token === t);
@@ -1756,17 +1923,19 @@ app.post('/h', (req, res) => {
     }
     if (!session && k) {
         const entry = db.keys.find(x => x.key === k);
-        if (entry) {
-            const isShared = (entry.note || '').match(/shared|public|owner/i);
-            const hwidOk = isShared || !entry.hwid || entry.hwid === h;
-            if (hwidOk) {
+        if (entry && !isKeyExpired(entry)) {
+            const shared = isSharedKey(entry);
+            const hwidOk = shared || !entry.hwid || entry.hwid === h;
+            // for unbound non-shared keys require an existing known player identity (no blind claiming)
+            const known = shared || entry.hwid === h || (db.users || []).some(x => (uid && x.user_id === uid) && (x.key === k || x.hwid === h));
+            if (hwidOk && known) {
                 // check ban before recovery
                 const ban = db.bans.find(b => b.hwid === h || b.key === k);
                 if (ban) return res.status(401).json({ error: 'no session' }); // uniform response
 
                 // recover: create new session with same token
                 const usr = (db.users || []).find(x =>
-                    (uid && x.user_id === uid) || x.hwid === h || x.key === k
+                    (uid && x.user_id === uid) || (h && x.hwid === h) || (k && x.key === k)
                 );
                 session = {
                     token: t, key: k, hwid: h,
@@ -1777,7 +1946,7 @@ app.post('/h', (req, res) => {
                     place_id: pi, job_id: j,
                     started: new Date().toISOString(),
                     last_hb: new Date().toISOString(),
-                    uptime: up || 0, hb_count: 0,
+                    uptime: up, hb_count: 0,
                 };
                 db.sessions.push(session);
                 console.log(`[hb] session recovered for ${session.player} (key ${k.slice(0,12)})`);
@@ -1840,22 +2009,23 @@ app.post('/h', (req, res) => {
 // dashboard page — requires valid discord session, no exceptions
 // dashboard.html lives OUTSIDE /public/ so static serving can never reach it
 app.get('/dashboard', adminAuth, (req, res) => {
+    res.setHeader('Content-Security-Policy', ADMIN_CSP);
+    res.setHeader('Cache-Control', 'no-store');
     res.sendFile(path.join(__dirname, 'dashboard.html'));
 });
 
-// user + stats data
-app.get('/api/admin/data', adminAuth, (req, res) => {
+// ---------------------------------------------------------------- admin data
+function buildAdminData(req) {
     const db = loadDB();
     const now = Date.now();
+    const activeCutoff = now - HEARTBEAT_TIMEOUT * 1000;
+    const sessionCutoff = now - SESSION_CLEANUP * 1000;
+    const allSessions = (db.sessions || []).filter(s => s && s.last_hb && new Date(s.last_hb).getTime() > sessionCutoff);
 
-    // build per-player user list (each unique player who ever loaded)
     const playerList = (db.users || []).map(u => {
-        const active = db.sessions.filter(s =>
-            s.user_id === u.user_id && (now - new Date(s.last_hb).getTime()) < HEARTBEAT_TIMEOUT * 1000
-        );
+        const active = allSessions.filter(s => s.user_id === u.user_id && new Date(s.last_hb).getTime() >= activeCutoff);
         const latest = active[active.length - 1];
-        // calculate current session uptime
-        const currentUptime = latest ? Math.floor((now - new Date(latest.started).getTime()) / 1000) : 0;
+        const currentUptime = latest ? Math.max(0, Math.floor((now - new Date(latest.started).getTime()) / 1000)) : 0;
         return {
             user_id: u.user_id,
             player: (latest && latest.player) || u.player || null,
@@ -1872,47 +2042,125 @@ app.get('/api/admin/data', adminAuth, (req, res) => {
             current_uptime: currentUptime,
             online: active.length > 0,
             sessions: active.length,
-            banned: db.bans.some(b => b.hwid === u.hwid || b.key === u.key),
+            banned: (db.bans || []).some(b => (b.hwid && b.hwid === u.hwid) || (b.key && b.key === u.key)),
         };
     });
 
-    // also include key-based info for key management
-    const keys = db.keys.map(k => ({
+    const keys = (db.keys || []).map(k => ({
         key: k.key,
         hwid: k.hwid || null,
-        created: k.created_at,
-        expires: k.expires_at,
-        last_seen: k.last_seen,
+        shared: isSharedKey(k),
+        expired: isKeyExpired(k, now),
+        created: k.created_at || null,
+        expires: k.expires_at || null,
+        last_seen: k.last_seen || null,
         loads: k.total_loads || 0,
         note: k.note || '',
+        player: k.last_player || null,
+        executor: k.last_executor || null,
+        active_sessions: allSessions.filter(s => s.key === k.key).length,
         bound_players: (db.users || []).filter(u => u.key === k.key).length
     }));
 
-    // include CSRF token (hash of session cookie) for secure POST requests
-    const cookies = parseCookies(req);
-    const csrfToken = cookies.vny_session ? hashToken(cookies.vny_session) : '';
+    const bans = (db.bans || []).map(b => ({
+        key: b.key || null, hwid: b.hwid || null, reason: b.reason || '', at: b.at || null
+    }));
 
-    res.json({
+    const playerSessions = allSessions.map(s => ({
+        id: tokenId(s.token),
+        key: s.key || '',
+        player: s.player || null,
+        user_id: s.user_id || null,
+        executor: s.executor || null,
+        device: s.device || 'unknown',
+        place_id: s.place_id || null,
+        started: s.started || null,
+        last_hb: s.last_hb || null,
+        hb_count: s.hb_count || 0,
+        uptime: s.uptime || 0,
+        online: new Date(s.last_hb).getTime() >= activeCutoff,
+    }));
+
+    const adminSessionList = [];
+    for (const [tok, s] of adminSessions) {
+        adminSessionList.push({
+            id: s.id || tokenId(tok),
+            discord_id: s.discord_id,
+            discord_name: s.discord_name,
+            avatar: s.avatar || null,
+            created: s.created || null,
+            last_seen: s.last_seen || s.created || null,
+            ip: s.ip || null,
+            ua: s.ua || '',
+            current: Boolean(req.adminToken && tok === req.adminToken)
+        });
+    }
+    adminSessionList.sort((a, b) => (b.created || 0) - (a.created || 0));
+
+    const envAdmins = DISCORD_ADMIN_IDS.map(id => ({ id, source: 'env' }));
+    const runtimeAdmins = (db.admins || []).filter(id => !DISCORD_ADMIN_IDS.includes(id)).map(id => ({ id, source: 'runtime' }));
+
+    const csrfToken = req.adminToken ? hashToken(req.adminToken) : '';
+    const me = req.adminUser || {};
+    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+    const todayMs = dayStart.getTime();
+
+    return {
         users: playerList,
         keys,
+        bans,
+        sessions: playerSessions,
+        admin_sessions: adminSessionList,
+        admins: envAdmins.concat(runtimeAdmins),
+        me: {
+            discord_id: me.discord_id || '',
+            discord_name: me.discord_name || '',
+            avatar: me.avatar || null,
+            session_id: req.adminToken ? tokenId(req.adminToken) : '',
+            csrf: csrfToken
+        },
         stats: {
             total_players: playerList.length,
-            total_keys: db.keys.length,
+            total_keys: keys.length,
+            keys_active: keys.filter(k => !k.expired).length,
+            keys_expired: keys.filter(k => k.expired).length,
             online: playerList.filter(u => u.online).length,
-            banned: db.bans.length,
+            banned: bans.length,
+            active_sessions: playerSessions.length,
             total_loads: (db.users || []).reduce((s, u) => s + (u.total_loads || 0), 0),
             total_play_time: Math.floor((db.users || []).reduce((s, u) => s + (u.total_play_time || 0), 0)),
             mobile_users: playerList.filter(u => u.device === 'mobile').length,
             pc_users: playerList.filter(u => u.device === 'pc').length,
+            new_today: (db.users || []).filter(u => u.first_seen && new Date(u.first_seen).getTime() >= todayMs).length,
+            loads_today: (db.log || []).filter(l => l.action === 'auth' && l.at && new Date(l.at).getTime() >= todayMs).length,
+            admins: envAdmins.length + runtimeAdmins.length
         },
-        log: db.log.slice(-2000).reverse(),
-        _csrf: csrfToken,
-    });
+        system: {
+            version: VERSION,
+            node: process.version,
+            uptime_s: Math.round(process.uptime()),
+            storage: USE_SUPABASE_STORAGE ? 'supabase' : (GITHUB_TOKEN ? 'github' : 'none'),
+            last_sync_at: _last_sync_at ? new Date(_last_sync_at).toISOString() : null,
+            last_sync_age_s: _last_sync_at ? Math.round((now - _last_sync_at) / 1000) : null,
+            sync_error: Boolean(_last_sync_error_at && _last_sync_error_at > _last_sync_at),
+            db_dirty: _db_dirty,
+            admin_session_ttl_h: Math.round(ADMIN_SESSION_TTL / 3600000)
+        },
+        log: (db.log || []).slice(-600).reverse(),
+        _csrf: csrfToken
+    };
+}
+
+app.get('/api/admin/data', adminAuth, (req, res) => {
+    res.json(buildAdminData(req));
 });
 
 // create key
 app.post('/api/admin/key', adminAuth, (req, res) => {
-    const { days, note } = req.body;
+    const b = jsonBody(req);
+    const rawDays = b.days;
+    const days = (rawDays === null || rawDays === undefined || rawDays === '' ) ? 0 : asInt(rawDays, 0, 0, 3650);
+    const note = cleanStr(b.note, 200);
     const db = loadDB();
     const key = genKey();
     const entry = {
@@ -1920,123 +2168,323 @@ app.post('/api/admin/key', adminAuth, (req, res) => {
         hwid: null,
         created_at: new Date().toISOString(),
         expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
-        note: note || '',
+        note,
         total_loads: 0
     };
+    if (b.shared === true) entry.shared = true;
     db.keys.push(entry);
-    addLog(db, 'key_created', days ? days + 'd' : 'lifetime', { key, note: note || '', admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    audit(req, db, 'key_created', days ? days + 'd' : 'lifetime', { key, note });
     saveDB(db);
-    res.json(entry);
+    res.json(Object.assign({ ok: true }, entry));
+});
+
+// update key (note / shared flag / extend by days)
+app.post('/api/admin/key/update', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const db = loadDB();
+    const entry = (db.keys || []).find(k => k.key === key);
+    if (!entry) return res.status(404).json({ error: 'not found' });
+    if (typeof b.note === 'string') entry.note = cleanStr(b.note, 200);
+    if (typeof b.shared === 'boolean') entry.shared = b.shared;
+    if (b.days !== undefined && b.days !== null && b.days !== '') {
+        const days = asInt(b.days, NaN, 0, 3650);
+        if (!Number.isFinite(days)) return res.status(400).json({ error: 'bad days' });
+        if (days === 0) entry.expires_at = null;
+        else {
+            const base = entry.expires_at && new Date(entry.expires_at).getTime() > Date.now() ? new Date(entry.expires_at).getTime() : Date.now();
+            entry.expires_at = new Date(base + days * 86400000).toISOString();
+        }
+    }
+    audit(req, db, 'key_updated', key, {
+        note: entry.note || '', expires: entry.expires_at || 'lifetime', shared: isSharedKey(entry)
+    });
+    saveDB(db);
+    res.json({ ok: true, key: entry });
+});
+
+// delete key
+app.post('/api/admin/key/delete', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const db = loadDB();
+    const entry = (db.keys || []).find(k => k.key === key);
+    if (!entry) return res.status(404).json({ error: 'not found' });
+    db.keys = db.keys.filter(k => k.key !== key);
+    db.sessions = db.sessions.filter(s => s.key !== key);
+    db.bans = db.bans.filter(b2 => b2.key !== key);
+    audit(req, db, 'key_deleted', key, { note: entry.note || '', player: entry.last_player || '' });
+    saveDB(db);
+    res.json({ ok: true, status: 'deleted' });
+});
+
+// bulk operations on keys: delete | kick | extend
+app.post('/api/admin/bulk', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const action = cleanStr(b.action, 20);
+    const keys = Array.isArray(b.keys)
+        ? b.keys.filter(x => typeof x === 'string').map(x => x.slice(0, 80)).slice(0, 200)
+        : [];
+    if (!keys.length) return res.status(400).json({ error: 'no keys' });
+    const keySet = new Set(keys);
+    const db = loadDB();
+    let affected = 0;
+    if (action === 'delete') {
+        const before = db.keys.length;
+        db.keys = db.keys.filter(k => !keySet.has(k.key));
+        db.sessions = db.sessions.filter(s => !keySet.has(s.key));
+        db.bans = db.bans.filter(b2 => !keySet.has(b2.key));
+        affected = before - db.keys.length;
+    } else if (action === 'kick') {
+        const before = db.sessions.length;
+        db.sessions = db.sessions.filter(s => !keySet.has(s.key));
+        affected = before - db.sessions.length;
+    } else if (action === 'extend') {
+        const days = asInt(b.days, NaN, 1, 3650);
+        if (!Number.isFinite(days)) return res.status(400).json({ error: 'bad days' });
+        for (const k of db.keys) {
+            if (!keySet.has(k.key)) continue;
+            const base = k.expires_at && new Date(k.expires_at).getTime() > Date.now() ? new Date(k.expires_at).getTime() : Date.now();
+            k.expires_at = new Date(base + days * 86400000).toISOString();
+            affected++;
+        }
+    } else {
+        return res.status(400).json({ error: 'bad action' });
+    }
+    audit(req, db, 'bulk_' + action, `${keys.length} key(s)`, { action, keys: keys.slice(0, 20), days: action === 'extend' ? asInt(b.days, 0, 0, 3650) : undefined });
+    saveDB(db);
+    res.json({ ok: true, action, affected });
 });
 
 // ban (supports key-based or hwid-based bans)
 app.post('/api/admin/ban', adminAuth, (req, res) => {
-    const { key, hwid, reason } = req.body;
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const reason = cleanStr(b.reason, 200);
+    let hwid = cleanStr(b.hwid, 128);
     const db = loadDB();
-
-    // resolve hwid: use provided or lookup from key
-    let banHwid = hwid;
-    let banKey = key;
-    if (!banHwid && key) {
-        const entry = db.keys.find(k => k.key === key);
-        if (entry) banHwid = entry.hwid;
+    const keyEntry = key ? (db.keys || []).find(k => k.key === key) : null;
+    if (!hwid && keyEntry) hwid = keyEntry.hwid || '';
+    if (!key && !hwid) return res.status(400).json({ error: 'need key or hwid' });
+    const banKey = key || null;
+    const banHwid = hwid || null;
+    const exists = (db.bans || []).some(x => (banKey && x.key === banKey) || (banHwid && x.hwid === banHwid));
+    if (!exists) {
+        db.bans.push({ key: banKey, hwid: banHwid, reason, at: new Date().toISOString() });
     }
-    if (!banKey && !banHwid) return res.status(400).json({ error: 'need key or hwid' });
-
-    db.bans.push({
-        key: banKey || null, hwid: banHwid || null,
-        reason: reason || '',
-        at: new Date().toISOString()
-    });
     // kill matching sessions
     db.sessions = db.sessions.filter(s => {
         if (banKey && s.key === banKey) return false;
         if (banHwid && s.hwid === banHwid) return false;
         return true;
     });
-    // find player name for log
     const usr = (db.users || []).find(u => u.hwid === banHwid) || {};
-    addLog(db, 'ban', `${usr.player || 'unknown'} — ${reason || 'no reason'}`, { key: banKey, hwid: banHwid, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    audit(req, db, 'ban', `${usr.player || keyEntry && keyEntry.last_player || 'unknown'} — ${reason || 'no reason'}`, { key: banKey, hwid: banHwid });
     saveDB(db);
-    res.json({ status: 'banned' });
+    res.json({ ok: true, status: 'banned' });
 });
 
 // unban (by key and/or hwid)
 app.post('/api/admin/unban', adminAuth, (req, res) => {
-    const { key, hwid } = req.body;
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const hwid = cleanStr(b.hwid, 128);
+    if (!key && !hwid) return res.status(400).json({ error: 'need key or hwid' });
     const db = loadDB();
-    db.bans = db.bans.filter(b => {
-        if (key && b.key === key) return false;
-        if (hwid && b.hwid === hwid) return false;
+    const before = db.bans.length;
+    db.bans = db.bans.filter(x => {
+        if (key && x.key === key) return false;
+        if (hwid && x.hwid === hwid) return false;
         return true;
     });
-    addLog(db, 'unban', '', { key, hwid, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    audit(req, db, 'unban', '', { key, hwid, removed: before - db.bans.length });
     saveDB(db);
-    res.json({ status: 'unbanned' });
+    res.json({ ok: true, status: 'unbanned' });
 });
 
-// delete key
-app.post('/api/admin/key/delete', adminAuth, (req, res) => {
-    const { key } = req.body;
-    const db = loadDB();
-    db.keys = db.keys.filter(k => k.key !== key);
-    db.sessions = db.sessions.filter(s => s.key !== key);
-    db.bans = db.bans.filter(b => b.key !== key);
-    addLog(db, 'key_deleted', '', { key, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
-    saveDB(db);
-    res.json({ status: 'deleted' });
-});
-
-// reset hwid (allow rebind)
+// reset hwid (allow rebind) + kick old sessions
 app.post('/api/admin/reset-hwid', adminAuth, (req, res) => {
-    const { key } = req.body;
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
     const db = loadDB();
-    const entry = db.keys.find(k => k.key === key);
+    const entry = (db.keys || []).find(k => k.key === key);
     if (!entry) return res.status(404).json({ error: 'not found' });
     entry.hwid = null;
     entry.bound_at = null;
-    addLog(db, 'hwid_reset', entry.last_player || '', { key, admin: req.adminUser.discord_name, admin_ip: getClientIP(req) });
+    db.sessions = db.sessions.filter(s => s.key !== key);
+    audit(req, db, 'hwid_reset', entry.last_player || '', { key });
     saveDB(db);
-    res.json({ status: 'hwid reset' });
+    res.json({ ok: true, status: 'hwid reset' });
 });
 
 // update note
 app.post('/api/admin/note', adminAuth, (req, res) => {
-    const { key, note } = req.body;
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const note = cleanStr(b.note, 200);
     const db = loadDB();
-    const entry = db.keys.find(k => k.key === key);
+    const entry = (db.keys || []).find(k => k.key === key);
     if (!entry) return res.status(404).json({ error: 'not found' });
-    entry.note = note || '';
+    entry.note = note;
+    audit(req, db, 'note_updated', key, { note });
     saveDB(db);
-    res.json({ status: 'updated' });
+    res.json({ ok: true, status: 'updated' });
+});
+
+// kick active player sessions without banning
+app.post('/api/admin/kick', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const key = cleanStr(b.key, 80);
+    const hwid = cleanStr(b.hwid, 128);
+    const user_id = cleanStr(b.user_id, 32);
+    const id = cleanStr(b.id, 32);
+    if (!key && !hwid && !user_id && !id) return res.status(400).json({ error: 'need target' });
+    const db = loadDB();
+    const before = db.sessions.length;
+    db.sessions = db.sessions.filter(s => {
+        if (id && tokenId(s.token) === id) return false;
+        if (key && s.key === key) return false;
+        if (hwid && s.hwid === hwid) return false;
+        if (user_id && String(s.user_id || '') === user_id) return false;
+        return true;
+    });
+    const kicked = before - db.sessions.length;
+    audit(req, db, 'kick', `${kicked} session(s)`, { key, hwid, user_id, id });
+    saveDB(db);
+    res.json({ ok: true, kicked });
+});
+
+// clear mobile dumps
+app.post('/api/admin/dumps/clear', adminAuth, (req, res) => {
+    const db = loadDB();
+    const before = (db.dumps || []).length;
+    db.dumps = [];
+    audit(req, db, 'dumps_cleared', `${before} dump(s)`);
+    saveDB(db);
+    res.json({ ok: true, cleared: before });
+});
+
+// revoke admin dashboard session(s)
+app.post('/api/admin/sessions/revoke', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const id = cleanStr(b.id, 32);
+    const others = b.others === true;
+    const db = loadDB();
+    let revoked = 0;
+    let selfRevoked = false;
+    for (const [tok, s] of Array.from(adminSessions.entries())) {
+        const sid = s.id || tokenId(tok);
+        const isCurrent = tok === req.adminToken;
+        if (others ? !isCurrent : (id && sid === id)) {
+            adminSessions.delete(tok);
+            revoked++;
+            if (isCurrent) selfRevoked = true;
+        }
+    }
+    if (revoked) {
+        saveAdminSessions();
+        audit(req, db, 'admin_sessions_revoked', others ? `${revoked} other session(s)` : id, { revoked });
+        saveDB(db);
+    }
+    if (selfRevoked) {
+        res.setHeader('Set-Cookie', `vny_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax${SERVER_URL.startsWith('https') ? '; Secure' : ''}`);
+    }
+    res.json({ ok: true, revoked });
+});
+
+// runtime admin allowlist (env admins are permanent and cannot be removed)
+app.post('/api/admin/admins', adminAuth, (req, res) => {
+    const b = jsonBody(req);
+    const action = cleanStr(b.action, 10);
+    const id = cleanStr(String(b.id === undefined || b.id === null ? '' : b.id), 20);
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'bad discord id' });
+    const db = loadDB();
+    db.admins = Array.isArray(db.admins) ? db.admins : [];
+    if (action === 'add') {
+        if (DISCORD_ADMIN_IDS.includes(id) || db.admins.includes(id)) return res.json({ ok: true, status: 'already_admin' });
+        db.admins.push(id);
+        audit(req, db, 'admin_added', id);
+        saveDB(db);
+        return res.json({ ok: true, status: 'added' });
+    }
+    if (action === 'remove') {
+        if (DISCORD_ADMIN_IDS.includes(id)) return res.status(400).json({ error: 'env admin cannot be removed' });
+        const before = db.admins.length;
+        db.admins = db.admins.filter(x => x !== id);
+        if (db.admins.length === before) return res.status(404).json({ error: 'not found' });
+        // revoke any active sessions for the removed admin
+        let revoked = 0;
+        for (const [tok, s] of Array.from(adminSessions.entries())) {
+            if (String(s.discord_id) === id) { adminSessions.delete(tok); revoked++; }
+        }
+        if (revoked) saveAdminSessions();
+        audit(req, db, 'admin_removed', id, { revoked_sessions: revoked });
+        saveDB(db);
+        return res.json({ ok: true, status: 'removed', revoked_sessions: revoked });
+    }
+    res.status(400).json({ error: 'bad action' });
+});
+
+// export full db (sanitised: no session tokens)
+app.get('/api/admin/export', adminAuth, (req, res) => {
+    const db = loadDB();
+    const safe = {
+        exported_at: new Date().toISOString(),
+        keys: db.keys || [],
+        users: db.users || [],
+        bans: db.bans || [],
+        admins: db.admins || [],
+        log: db.log || [],
+        sessions: (db.sessions || []).map(s => {
+            const { token, ...rest } = s || {};
+            return rest;
+        })
+    };
+    res.setHeader('Content-Disposition', `attachment; filename="remnant-export-${new Date().toISOString().slice(0, 10)}.json"`);
+    res.json(safe);
 });
 
 // ============================================================
 //  MOBILE DUMP (requires valid session token)
 // ============================================================
-let _dumps = [];
+const dumpLimits = new Map(); // ip -> { count, resetAt }
 app.post('/dump', (req, res) => {
-    const d = req.body;
-    if (!d || typeof d !== 'object') return res.status(400).json({ error: 'bad' });
-    // require a valid session token to prevent spam
-    if (d.t) {
-        const db = loadDB();
-        const session = db.sessions.find(s => s.token === d.t);
-        if (!session) return res.status(401).json({ error: 'invalid session' });
-    } else {
-        return res.status(401).json({ error: 'no token' });
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = getClientIP(req);
+    const now = Date.now();
+    let dl = dumpLimits.get(ip);
+    if (!dl || now > dl.resetAt) { dl = { count: 0, resetAt: now + 300000 }; dumpLimits.set(ip, dl); }
+    dl.count++;
+    if (dl.count > 30) return res.status(429).json({ error: 'rate limited' });
+    const body = jsonBody(req);
+    const t = cleanStr(body.t, 128);
+    if (!t) return res.status(401).json({ error: 'no token' });
+    const db = loadDB();
+    const session = (db.sessions || []).find(s => s.token === t && s.last_hb && (now - new Date(s.last_hb).getTime()) < SESSION_CLEANUP * 1000);
+    if (!session) return res.status(401).json({ error: 'invalid session' });
+
+    const entry = {};
+    for (const k of safeKeys(body)) {
+        if (k === 't' || k === '_ts' || k === '_ip' || k === '_session_id') continue;
+        const v = body[k];
+        if (typeof v === 'string') entry[k] = cleanStr(v, 500);
+        else if (typeof v === 'number' || typeof v === 'boolean' || v === null) entry[k] = v;
+        else if (typeof v === 'object') {
+            try { entry[k] = JSON.parse(JSON.stringify(v)); } catch { /* skip un-serialisable */ }
+        }
     }
-    d._ts = new Date().toISOString();
-    d._ip = getClientIP(req);
-    delete d.t; // don't store the token in dump data
-    _dumps.push(d);
-    if (_dumps.length > 20) _dumps.shift(); // keep last 20
-    console.log(`[dump] received from ${d.player || '?'} — ${Object.keys(d).length} fields`);
+    entry._ts = new Date().toISOString();
+    entry._ip = ip;
+    entry._session_id = tokenId(t);
+    db.dumps.push(entry);
+    if (db.dumps.length > 20) db.dumps = db.dumps.slice(-20);
+    saveDB(db);
+    console.log(`[dump] received from ${entry.player || '?'} — ${Object.keys(entry).length} fields`);
     res.json({ status: 'ok' });
 });
 
 app.get('/api/admin/dumps', adminAuth, (req, res) => {
-    res.json(_dumps);
+    res.json(loadDB().dumps || []);
 });
 
 // ============================================================
@@ -2097,6 +2545,7 @@ app.get('/sys/remnant', (req, res) => {
     res.json({
         ok: true,
         service: 'remnant',
+        version: VERSION,
         uptime_s: Math.round(process.uptime()),
         storage,
         loader_ready: fs.existsSync(path.join(__dirname, 'remnant.lua')),
@@ -2111,6 +2560,14 @@ app.get('/sys/remnant', (req, res) => {
 app.all('/api/admin/*', adminAuth, (req, res) => { res.status(404).end(); });
 // catch-all 404 — reveal nothing about the server
 app.use((req, res) => { res.status(404).end(); });
+// uniform JSON error handler — never leak stack traces or Express error pages
+app.use((err, req, res, next) => {
+    if (res.headersSent) return;
+    if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'too large' });
+    if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) return res.status(400).json({ error: 'bad json' });
+    console.log('[err]', req.method, req.path, err && err.message ? String(err.message).slice(0, 200) : 'unknown');
+    res.status(500).json({ error: 'server error' });
+});
 
 // ============================================================
 //  SELF-PING (keep alive on free tier)
@@ -2172,6 +2629,12 @@ app.listen(PORT, async () => {
         }
         for (const [ip, entry] of oauthAttempts) {
             if (now > entry.resetAt) oauthAttempts.delete(ip);
+        }
+        for (const [ip, entry] of dumpLimits) {
+            if (now > entry.resetAt) dumpLimits.delete(ip);
+        }
+        for (const [ip, ts] of loaderLogged) {
+            if (now - ts > 3600000) loaderLogged.delete(ip);
         }
         // cleanup expired admin sessions
         for (const [token, sess] of adminSessions) {
