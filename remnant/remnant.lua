@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.45
-    v5.45: hold hygiene - no 0.5s GuardCaught hold, feint hold capped & clamped 0.30s, GUARD_TAIL 0.06, stale guard dropped before far attacks
+    VNY // REMNANT v5.46
+    v5.46: better perfect parry + tighter hold - ping-peak lead, early-biased lunge crossing, animation-locked feint hold, faster post-block release, later refresh window
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -146,7 +146,7 @@ local DETECT_FRESH   = 0.18  -- wider window to catch animation starts reliably
 -- parry lead: block pressed this many seconds BEFORE hit arrives
 -- lower = block closer to hit = MORE post-hit deflect margin
 -- plead 0.09 → block 90ms early → 90ms of deflect AFTER hit (centered in window)
-local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hitStart
+local PARRY_LEAD     = 0.07  -- 70ms pre-hit, 110ms deflect window left after hitStart
 local PARRY_LEAD_MAX = 0.60  -- hard cap (RTT-adaptive lead: arrival ~PARRY_LEAD before predicted contact)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
@@ -1057,8 +1057,14 @@ local function should_parry_attack(dist, weapon, atk_name, phase, t_start, t_end
         return true, t_start
     end
     if close > 0.5 and t_end and t_end > t_start then
-        local t_cross = (dist - reach) / close
-        if t_cross >= t_start and t_cross <= t_end then
+        local t_cross_plain = (dist - reach) / close
+        if t_cross_plain >= t_start and t_cross_plain <= t_end then
+            -- Contact can only land inside the active window. Bias the predicted
+            -- crossing slightly early (closing speed often catches lunges late):
+            -- a too-early press is covered by the rolling refresh, a late one hits.
+            local t_cross = (dist - reach) / (close * 1.15)
+            if t_cross < t_start then t_cross = t_start end
+            if t_cross > t_end then t_cross = t_end end
             return true, t_cross
         end
     end
@@ -1345,7 +1351,8 @@ G = {
     refresh_at = 0,               -- earliest safe time for the single rolling RetainGuard refresh
     refresh_used = false,         -- rolling refresh already consumed this guard session
     press_unconfirmed_since = 0,  -- synthetic press sent; cleared once the game reports blocking
-    feint_hold_grace = 0.30,      -- v7322: hold an already-raised guard this long after a feint
+    feint_hold_grace = 0.30,      -- fallback only; normal hold follows the feint animation remaining time
+    feint_hold_flag = false,       -- hold_until was last set by a playing feint animation
     refresh_done_for = nil,
     last_guard_caught_at = 0,
     last_combat_at = 0,
@@ -1492,7 +1499,7 @@ local function press_block(reason)
         -- StopBlocking defers the real release only until the StartBlocking window edge;
         -- RetainGuard refreshes open a new server window but never move this edge.
         G.session_edge = G.down_at + DEFLECT_WINDOW - 0.002
-        G.refresh_at = G.session_edge - REBLOCK_GAP - 0.050
+        G.refresh_at = G.session_edge - REBLOCK_GAP - 0.040
         G.refresh_used = false
     end
     G.press_unconfirmed_since = G.down_at
@@ -1676,7 +1683,7 @@ do
                         if ke > keep_until then keep_until = ke end
                     end
                 end
-                G.hold_until = math.max(now + 0.05, keep_until)
+                G.hold_until = math.max(now + 0.025, keep_until)
                 gtrace(fmt("BLOCKIMPACT attacker=%s release=+%.0fms block=+%.0fms",
                     tostring(attacker_name), (G.bi_release - now) * 1000, (G.bi_block_until - now) * 1000))
                 if C.auto_reblock and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0
@@ -1735,7 +1742,7 @@ do
                             if ke > keep_until then keep_until = ke end
                         end
                     end
-                    G.hold_until = math.max(now + 0.05, keep_until)
+                    G.hold_until = math.max(now + 0.025, keep_until)
                 end
             end)
         end
@@ -1746,7 +1753,7 @@ do
                     local now = tick()
                     G.last_guard_caught_at = now
                     G.last_combat_at = now
-                    if now + 0.08 > G.hold_until then G.hold_until = now + 0.08 end
+                    if now + 0.035 > G.hold_until then G.hold_until = now + 0.035 end
                     gtrace(fmt("GUARDCAUGHT seq=%s", tostring(counter)))
                 end
             end)
@@ -2128,8 +2135,8 @@ function guard_tick(now)
     -- keep the guard up forever: passive drain is 4/s and bait swings would guard-break us.
     if G.down and blocking and next_due == nil and tap_due == nil and now >= G.hold_until
         and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
-        local caught_recent = (now - (G.last_guard_caught_at or 0)) < 0.04
-        local recent_contact = (now - (G.last_combat_at or 0)) < 0.04
+        local caught_recent = (now - (G.last_guard_caught_at or 0)) < 0.025
+        local recent_contact = (now - (G.last_combat_at or 0)) < 0.025
         local pending_refresh = false
         for _, d in pairs(G.demands) do
             if d.win_end >= now - 0.02 and not d.covered and d.press_at <= now + 0.22 then
@@ -3346,7 +3353,7 @@ do
                         local remend = math.max(0, (wanim_end - tp0) / spd0)
                         wend_est = now_t + remend
                         if not future_guard and mp_char then
-                            local lead0 = math.min(PARRY_LEAD + (S._ping_s or 0), PARRY_LEAD_MAX)
+                            local lead0 = math.min(PARRY_LEAD + (S._ping_lead_s or S._ping_s or 0), PARRY_LEAD_MAX)
                             local kkey = "safety|" .. aname .. "|" .. tostring(math.floor((now_t + rem2) * 1000))
                             guard_demand(kkey, now_t + rem2 - lead0, now_t + rem2, now_t + remend,
                                 aname .. "|p2safe",
@@ -4207,7 +4214,7 @@ local function combat_tick()
     end
 
     S.fn += 1
-    if S.fn % 30 == 0 then
+    if S.fn % 15 == 0 then
         pcall(function()
             local stats = game:GetService("Stats")
             local net = stats and stats:FindFirstChild("Network")
@@ -4215,7 +4222,12 @@ local function combat_tick()
             local pi = ssi and ssi:FindFirstChild("Data Ping")
             local ms = pi and pi:GetValue()
             if type(ms) == "number" and ms == ms and ms > 0 and ms < 1000 then
-                S._ping_s = math.clamp(ms / 1000, 0, 0.5)
+                local ps = math.clamp(ms / 1000, 0, 0.5)
+                local pk = S._ping_peak_s or ps
+                if ps > pk then pk = ps else pk = math.max(ps, pk - 0.025) end
+                S._ping_s = ps          -- current RTT sample (deflect window model)
+                S._ping_peak_s = pk     -- decaying peak: lead stays safe right after a spike
+                S._ping_lead_s = pk     -- press lead uses the peak
             end
         end)
     end
@@ -4339,12 +4351,18 @@ local function combat_tick()
         elseif closing_speed > 5 then approach_boost = 0.02  -- fast walk: 20ms
         end
 
-        -- pre-scan feints once per entity (avoids O(tracks²))
+        -- pre-scan feints once per entity (avoids O(tracks^2))
         local _has_feint = false
+        local _feint_rem = 0
         if C.anti_feint then
             for _, ft in ipairs(tracks) do
                 if ft.Animation and FEINTS[ft.Animation.AnimationId] then
-                    _has_feint = true; break
+                    _has_feint = true
+                    local fl = (type(ft.Length) == "number" and ft.Length > 0) and ft.Length or 0.30
+                    local fp = (type(ft.TimePosition) == "number") and ft.TimePosition or 0
+                    local fs = (type(ft.Speed) == "number" and ft.Speed > 0.05) and ft.Speed or 1
+                    local frem = (fl - fp) / fs
+                    if frem > _feint_rem then _feint_rem = frem end
                 end
             end
         end
@@ -4362,28 +4380,34 @@ local function combat_tick()
             end
             if S.pistol_windups then S.pistol_windups[ent.char] = nil end
             if S._counter_pending_p2 then S._counter_pending_p2[ent.char.Name] = nil end
-            if fdrop then
-                -- v7322: feints can land up to 0.18s before contact. If our guard is already
-                -- up (high-RTT lead / Naginata gap), do NOT release right away: releasing a
-                -- held guard starts WHIFF end-lag (~0.4s, CanBlock false) and a follow-up
-                -- hit lands for free. Hold through the feint; a follow-up demand can still
-                -- refresh the deflect window or fall back to a regular held block.
-                if G.down or G.blocking then
-                    -- the feinted attack will not land: cap the hold to the feint grace
-                    -- (preserve any other live non-contact demand's window)
-                    local fkeep = now + (G.feint_hold_grace or 0.30)
-                    for _, dd in pairs(G.demands) do
-                        if not dd.contact and dd.win_end >= now - 0.02 then
-                            local ke = dd.win_end + GUARD_TAIL
-                            if ke > fkeep then fkeep = ke end
-                        end
+            if G.down or G.blocking then
+                -- hold only while the feint animation is actually playing (+ short tail):
+                -- releasing a held guard starts WHIFF end-lag (~0.4s, CanBlock false), so
+                -- ride the feint out; a real follow-up animation then extends the hold
+                -- through its own window, or gets dropped early for a fresh deflect press
+                -- cap the hold at feint_hold_grace: shorter feints release sooner,
+                -- long / held feint poses never hold past the old 0.30s ceiling
+                local frem = _feint_rem + 0.10
+                local fcap = G.feint_hold_grace or 0.30
+                if frem > fcap then frem = fcap end
+                local fkeep = now + frem
+                for _, dd in pairs(G.demands) do
+                    if not dd.contact and dd.win_end >= now - 0.02 then
+                        local ke = dd.win_end + GUARD_TAIL
+                        if ke > fkeep then fkeep = ke end
                     end
-                    G.hold_until = fkeep
-                elseif next(G.demands) == nil then
-                    G.hold_until = 0
                 end
-            elseif next(G.demands) == nil and not G.down and not G.blocking then
+                G.hold_until = fkeep
+                G.feint_hold_flag = true
+            elseif fdrop and next(G.demands) == nil then
                 G.hold_until = 0
+                G.feint_hold_flag = false
+            end
+        elseif G.feint_hold_flag then
+            -- feint animation ended (or was cancelled): stop extending the hold
+            G.feint_hold_flag = false
+            if (G.down or G.blocking) and G.hold_until > now + 0.10 then
+                G.hold_until = now + 0.10
             end
         end
 
@@ -4637,12 +4661,13 @@ local function combat_tick()
 
             -- exact press timing: server BlockRequest arrival should land ~PARRY_LEAD
             -- before predicted contact (Data Ping is RTT)
-            local ping_s = S._ping_s or 0
+            local ping_raw = S._ping_s or 0
+            local ping_s = S._ping_lead_s or ping_raw  -- decaying ping peak: no late press on a spike
             local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
             local fcl = S.feint_commit_lead or 0.18
             local feint_safe_lead = fcl - 0.015
             if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
-                and ping_s <= feint_safe_lead - 0.02 then
+                and ping_raw <= feint_safe_lead - 0.02 then
                 lead_real = feint_safe_lead
             end
 
@@ -4651,7 +4676,7 @@ local function combat_tick()
             --  * another demand is already live (Naginata p2 / second attacker): hold
             --  * far future contact with nothing else live: drop the stale guard now so
             --    the next attack gets a fresh on-time press instead of a long stale hold
-            if parry_ok and gate_ok and t_contact <= 0.85 then
+            if parry_ok and gate_ok and t_contact <= 1.50 then
                 S._guard_attack_active = now
                 if G.down or G.blocking then
                     local live_req = false
@@ -4660,6 +4685,8 @@ local function combat_tick()
                     end
                     local press_due_in = t_contact - lead_real
                     if not live_req and press_due_in > 0.44 then
+                        -- WHIFF (0.4s) recovers before press_at: release now, press fresh at
+                        -- press_at -> real 0.18s deflect window instead of a stale held block
                         if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
                     elseif press_due_in <= 0.44 or live_req then
                         local hold_need = now + t_win_end + GUARD_TAIL
@@ -4680,11 +4707,13 @@ local function combat_tick()
                     if fd.attack_key == fkey then G.demands[fk] = nil; fdrop = true end
                 end
                 if fdrop then
-                    -- keep an already-raised guard through the feint (v7322 late feint)
+                    -- keep an already-raised guard while the feint animation plays
+                    -- (+0.10s tail; _feint_rem comes from the pre-scan above)
                     if G.down or G.blocking then
-                        -- cap the hold to the feint grace (feinted attack will not land);
-                        -- keep any other live non-contact demand's window
-                        local fkeep = now + (G.feint_hold_grace or 0.30)
+                        local frem = (_feint_rem or 0) + 0.10
+                        local fcap = G.feint_hold_grace or 0.30
+                        if frem > fcap then frem = fcap end
+                        local fkeep = now + frem
                         for _, dd in pairs(G.demands) do
                             if not dd.contact and dd.win_end >= now - 0.02 then
                                 local ke = dd.win_end + GUARD_TAIL
@@ -4692,6 +4721,7 @@ local function combat_tick()
                             end
                         end
                         G.hold_until = fkeep
+                        G.feint_hold_flag = true
                     elseif next(G.demands) == nil then
                         G.hold_until = 0
                     end
@@ -4719,12 +4749,13 @@ local function combat_tick()
             -- exact press timing:
             --   server BlockRequest arrival should land ~PARRY_LEAD before predicted
             --   contact; Data Ping is RTT, so press local = contact_local - RTT - PARRY_LEAD.
-            local ping_s = S._ping_s or 0
+            local ping_raw = S._ping_s or 0
+            local ping_s = S._ping_lead_s or ping_raw  -- decaying ping peak: no late press on a spike
             local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
             local fcl = S.feint_commit_lead or 0.18
             local feint_safe_lead = fcl - 0.015
             if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
-                and ping_s <= feint_safe_lead - 0.02 then
+                and ping_raw <= feint_safe_lead - 0.02 then
                 lead_real = feint_safe_lead
             end
             local action_lead = (parry_ok and lead_real) or DODGE_LEAD
@@ -6606,7 +6637,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.45 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.46 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7994,7 +8025,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.45 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.46 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8438,4 +8469,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.45 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.46 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
