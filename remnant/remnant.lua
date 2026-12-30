@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.69
-    v5.69: respawn guard reset + hitstun handling (PlayerHit releases guard, no presses while hit), VIM release held-flag failsafe, unsheathe method cycling, input path rotates after 2 failures
+    VNY // REMNANT v5.70
+    v5.70: module wrappers (fast_draw, no_fall_stun) read live config from any script reload; stale old-version wrappers neutralised, unsheathe animation speed restored when Faster Draw is turned off
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -6868,32 +6868,81 @@ do
     _vny_extras.get_available_skins = get_available_skins
 
     local function setup_client_extras()
+        -- publish the live config so module wrappers installed by any earlier REMNANT
+        -- execution read the current toggles instead of their stale captured C table
+        local live_env = nil
+        pcall(function()
+            live_env = (type(getgenv) == "function" and getgenv()) or _G
+            if live_env ~= nil then rawset(live_env, "_vny_live_cfg", C) end
+        end)
+        local function live_cfg()
+            local e = nil
+            pcall(function() e = (type(getgenv) == "function" and getgenv()) or _G end)
+            local c = e and rawget(e, "_vny_live_cfg")
+            if type(c) == "table" then return c end
+            return C
+        end
+        -- old v1 wrappers captured their own C table in an upvalue; neutralise it so
+        -- they cannot keep enforcing stale toggles (e.g. fast_draw/no_fall_stun on)
+        local function neutralize_upvalues(fn)
+            if type(fn) ~= "function" then return false end
+            local done = false
+            if type(debug) == "table" and type(debug.getupvalue) == "function" then
+                for i = 1, 60 do
+                    local ok, name, val = pcall(debug.getupvalue, fn, i)
+                    if not ok or name == nil then break end
+                    if type(val) == "table" and type(val.fast_draw) == "boolean" then
+                        pcall(function() val.fast_draw = false; val.no_fall_stun = false end)
+                        done = true
+                    end
+                end
+            elseif type(debug) == "table" and type(debug.getupvalues) == "function" then
+                local ok, ups = pcall(debug.getupvalues, fn)
+                if ok and type(ups) == "table" then
+                    for _, val in pairs(ups) do
+                        if type(val) == "table" and type(val.fast_draw) == "boolean" then
+                            pcall(function() val.fast_draw = false; val.no_fall_stun = false end)
+                            done = true
+                        end
+                    end
+                end
+            end
+            return done
+        end
         pcall(function()
             local ctrl = LP:WaitForChild("PlayerScripts", 8):WaitForChild("Controllers", 8)
             local Stun = require(ctrl:WaitForChild("StunController", 8))
-            if not Stun._vny_wrap then
+            if not Stun._vny_v2 then
                 Stun._vny_wrap = true
                 local orig_apply = Stun.ApplyStun
+                neutralize_upvalues(orig_apply)
                 Stun.ApplyStun = function(kind, ...)
-                    if C.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
+                    local cfg = live_cfg()
+                    if cfg.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
                     return orig_apply(kind, ...)
                 end
                 local orig_sync = Stun.SyncServerDeadline
+                neutralize_upvalues(orig_sync)
                 Stun.SyncServerDeadline = function(kind, ...)
-                    if C.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
+                    local cfg = live_cfg()
+                    if cfg.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
                     return orig_sync(kind, ...)
                 end
+                Stun._vny_v2 = true
             end
             local Fall = require(ctrl:WaitForChild("FallController", 8))
-            if not Fall._vny_wrap then
+            if not Fall._vny_v2 then
                 Fall._vny_wrap = true
                 local orig_fapply = Fall.ApplyStun
                 if orig_fapply then
+                    neutralize_upvalues(orig_fapply)
                     Fall.ApplyStun = function(...)
-                        if C.no_fall_stun then return end
+                        local cfg = live_cfg()
+                        if cfg.no_fall_stun then return end
                         return orig_fapply(...)
                     end
                 end
+                Fall._vny_v2 = true
             end
         end)
         pcall(function()
@@ -6901,16 +6950,19 @@ do
             local _cr = _sh and _sh:WaitForChild("CombatRecovery", 5)
             local CR = _cr and require(_cr)
             if not CR then return end
-            if not CR._vny_wrap then
+            if not CR._vny_v2 then
                 CR._vny_wrap = true
                 local orig_begin = CR.Begin
+                neutralize_upvalues(orig_begin)
                 CR.Begin = function(store, name, opts)
-                    if C.fast_draw and name == "DRAW_ENDLAG" then
+                    local cfg = live_cfg()
+                    if cfg.fast_draw and name == "DRAW_ENDLAG" then
                         local now = workspace:GetServerTimeNow()
                         return { attack = now, block = now, dodge = now }
                     end
                     return orig_begin(store, name, opts)
                 end
+                CR._vny_v2 = true
             end
         end)
     end
@@ -6936,8 +6988,12 @@ do
         local ok, trs = pcall(anim.GetPlayingAnimationTracks, anim)
         if not ok or not trs then return end
         for _, tr in ipairs(trs) do
-            if tr.Animation and tr.Animation.AnimationId == aid and tr.Speed < 2.5 then
-                pcall(function() tr:AdjustSpeed(2.5) end)
+            if tr.Animation and tr.Animation.AnimationId == aid then
+                if C.fast_draw then
+                    if tr.Speed < 2.5 then pcall(function() tr:AdjustSpeed(2.5) end) end
+                elseif tr.Speed > 1.01 then
+                    pcall(function() tr:AdjustSpeed(1) end)
+                end
             end
         end
     end
@@ -7167,7 +7223,13 @@ do
                     _vny_extras.skin_restore = false
                     tick_skin()
                 end
-                if C.fast_draw then tick_fast_draw() end
+                if C.fast_draw then
+                    _vny_extras.fast_draw_touched = true
+                    tick_fast_draw()
+                elseif _vny_extras.fast_draw_touched then
+                    tick_fast_draw()
+                    _vny_extras.fast_draw_touched = false
+                end
             end)
             task.wait(0.08)
         end
@@ -7646,7 +7708,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.69 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.70 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -9034,7 +9096,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.69 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.70 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9392,8 +9454,8 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.69</font>'
-                plain[#plain + 1] = "VNY v5.69"
+                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.70</font>'
+                plain[#plain + 1] = "VNY v5.70"
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9498,4 +9560,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.69 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.70 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
