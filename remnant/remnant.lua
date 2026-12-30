@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v6.0
-    v6.0: full combat/input engine rewrite - simultaneous native+InputDispatcher press with automatic VIM fallback, block-animation proof, self-calibrating press latency and outcome bias, clean geometric attack phase scheduler, tap-only pulse with watchdog
+    VNY // REMNANT v5.73
+    v5.73: combat/input engine rework - simultaneous native+InputDispatcher press with automatic VIM fallback, block-animation proof, self-calibrating press latency and outcome bias, clean geometric attack phase scheduler, tap-only pulse with watchdog
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -7023,7 +7023,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v6.0 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.73 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8411,7 +8411,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v6.0 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.73 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8769,7 +8769,7 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                local _vline = string.format("VNY v6.0 | %s | lat %+.0fms | bias %+.0fms",
+                local _vline = string.format("VNY v5.73 | %s | lat %+.0fms | bias %+.0fms",
                     tostring(S._guard_mode or "?"), (S.block_lat or 0) * 1000, (S.lead_bias or 0) * 1000)
                 lines[#lines + 1] = '<font color="#8a8f98">' .. _vline .. '</font>'
                 plain[#plain + 1] = _vline
@@ -8877,4 +8877,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v6.0 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.73 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
