@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.42
-    v5.42: movement-aware exact-time parry - predicts contact inside hit window with closing speed / lunge, presses on time, no facing veto
+    VNY // REMNANT v5.43
+    v5.43: hard auto-counter off latch + dual-env instance token (stops stale/second instances), movement-aware exact-time parry
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -32,9 +32,16 @@ do
         pcall(function() prev = rawget(env, "_vny_remnant_unhook") end)
         if type(prev) == "function" then pcall(prev) end
         pcall(function() rawset(env, "_vny_remnant_unhook", nil) end)
+        if _G ~= nil and _G ~= env then
+            local prev2 = nil
+            pcall(function() prev2 = rawget(_G, "_vny_remnant_unhook") end)
+            if type(prev2) == "function" and prev2 ~= prev then pcall(prev2) end
+            pcall(function() rawset(_G, "_vny_remnant_unhook", nil) end)
+        end
         local sess = tostring(math.random(100000, 999999)) .. "-" .. tostring(math.floor((os.clock and os.clock() or 0) * 1000000))
         _VNY_SESSION = sess
         pcall(function() rawset(env, "_vny_remnant_session", sess) end)
+        pcall(function() rawset(_G, "_vny_remnant_session", sess) end)
     end
 end
 
@@ -611,6 +618,7 @@ local S = {
     my_combo_next     = 1,       -- our next M1 combo index (1..4) from AttackConfirmed a3
     last_parry_atk    = {},      -- char_name -> { weapon, name } of the swing we actually parried
     feint_commit_lead = 0.18,    -- v7322 CombatConfig.FEINT_COMMIT_LEAD: late feint stays legal until 0.18s before contact
+    counter_locked    = (C.auto_counter ~= true),  -- latched off when auto counter is disabled (survives config re-reads)
     my_weapon         = "?",     -- our detected weapon from animations
     -- (ghost tracking removed — game no longer has ghosts)
     -- approach velocity tracking per character
@@ -635,11 +643,18 @@ pcall(function() if type(getgenv) == "function" then S._env = getgenv() end end)
 if S._env == nil then S._env = _G end
 S.is_active = function()
     if not S.running then return false end
-    local env = S._env
-    if env ~= nil and _VNY_SESSION ~= nil then
-        local cur = nil
-        pcall(function() cur = rawget(env, "_vny_remnant_session") end)
-        return cur == _VNY_SESSION
+    if _VNY_SESSION ~= nil then
+        local env = S._env
+        if env ~= nil then
+            local cur = nil
+            pcall(function() cur = rawget(env, "_vny_remnant_session") end)
+            if cur ~= _VNY_SESSION then return false end
+        end
+        if _G ~= nil and _G ~= env then
+            local curg = nil
+            pcall(function() curg = rawget(_G, "_vny_remnant_session") end)
+            if curg ~= nil and curg ~= _VNY_SESSION then return false end
+        end
     end
     return true
 end
@@ -2884,7 +2899,7 @@ local _counter_stats = { fired = 0, skipped_exh = 0, skipped_combo = 0, skipped_
 -- Mobile: InputDispatcher.Touch is the native path (same as parry/block).
 local function _press_m1()
     -- HARD GATE: with auto counter OFF no synthetic attack input may ever leave this script.
-    if not C.auto_counter or not S.is_active() then return false end
+    if not C.auto_counter or S.counter_locked or not S.is_active() then return false end
     -- self-healing tap: release any stale hold FIRST (recovers from a lost release
     -- under lag), then press and schedule two releases so a dropped input event
     -- can never leave the game's HeldActions counter stuck at >=1 until respawn.
@@ -2977,7 +2992,7 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
     local attempt_noted = false
     local function elapsed_ms() return (tick() - _counter_fire_time) * 1000 end
     local function still_valid()
-        if not C.auto_counter then _ctrace("  STOP auto_counter disabled"); return false end
+        if not C.auto_counter or S.counter_locked then _ctrace("  STOP auto_counter disabled"); return false end
         if not S.is_active() then _ctrace("  STOP instance inactive/unhooked"); return false end
         if _counter_fire_time <= 0 then _ctrace("  STOP window expired"); return false end
         if _counter_fire_time ~= fire_id then _ctrace("  STOP superseded by new deflect"); return false end
@@ -3345,7 +3360,7 @@ do
             end
             _npc_calibrate_attacker(attacker_name)
             if C.parry_visual then flash_parry() end
-            if not C.auto_counter then _ctrace("  SKIP C.auto_counter is false"); return end
+            if not C.auto_counter or S.counter_locked then _ctrace("  SKIP C.auto_counter is false"); return end
             if not S.is_active() then _ctrace("  SKIP instance inactive/unhooked"); return end
             if not my_char or not alive(my_char) then _ctrace("  SKIP no character / dead"); return end
 
@@ -6263,6 +6278,7 @@ local function build_menu()
     local function counter_show(v) for _, r in ipairs(counter_subs) do r.Visible = v end end
     make_toggle(gb_counter, "auto counter-attack", C.auto_counter, 0, function(v)
         C.auto_counter = v
+        S.counter_locked = not v
         counter_show(v)
         if not v and S.cancel_counter then S.cancel_counter() end
     end)
@@ -6533,7 +6549,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.42 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.43 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -6589,6 +6605,8 @@ local function build_menu()
             for k, v in pairs(loaded) do
                 if DEFAULT_CFG[k] ~= nil then C[k] = v end
             end
+            S.counter_locked = (C.auto_counter ~= true)
+            if S.counter_locked and S.cancel_counter then S.cancel_counter() end
             print("[vny] config loaded"); task.defer(build_menu)
         else
             print("[vny] no saved config found")
@@ -6602,6 +6620,7 @@ local function build_menu()
                 C[k] = v
             end
         end
+        S.counter_locked = (C.auto_counter ~= true)
         print("[vny] reset to defaults"); task.defer(build_menu)
     end)
     make_button(gb_system, "UNHOOK", 3, T.neg, unhook)
@@ -7809,6 +7828,7 @@ local function build_mobile_menu()
     local function m_counter_show(v) for _, r in ipairs(m_counter_subs) do r.Visible = v end end
     mob_toggle(cp, "auto counter-attack", C.auto_counter, 21, function(v)
         C.auto_counter = v
+        S.counter_locked = not v
         m_counter_show(v)
         if not v and S.cancel_counter then S.cancel_counter() end
     end)
@@ -7917,7 +7937,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.42 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.43 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -7931,6 +7951,8 @@ local function build_mobile_menu()
             for k, v in pairs(loaded) do
                 if DEFAULT_CFG[k] ~= nil then C[k] = v end
             end
+            S.counter_locked = (C.auto_counter ~= true)
+            if S.counter_locked and S.cancel_counter then S.cancel_counter() end
             dbg("config loaded"); task.defer(build_mobile_menu)
         else dbg("no saved config found") end
     end)
@@ -7940,6 +7962,7 @@ local function build_mobile_menu()
                 C[k] = Color3.fromRGB(v[1], v[2], v[3])
             else C[k] = v end
         end
+        S.counter_locked = (C.auto_counter ~= true)
         dbg("reset to defaults"); task.defer(build_mobile_menu)
     end)
     mob_button(cfp, "UNHOOK", 34, T.neg, unhook)
@@ -8358,4 +8381,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.42 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.43 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
