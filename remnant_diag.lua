@@ -69,6 +69,39 @@ if pg then
 end
 add("remnant GUI texts found=" .. #guiTexts)
 for i = 1, math.min(#guiTexts, 12) do add("  " .. guiTexts[i]) end
+local verTexts = {}
+local seenV = {}
+if pg then
+  for _, d in ipairs(pg:GetDescendants()) do
+    if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+      local t = d.Text
+      if type(t) == "string" and #t > 0 and #t < 200 then
+        local low = t:lower()
+        if low:find("remnant") or low:find("parry off") or t:match("[vV]%d+%.%d+") or t:match("VNY") then
+          if not seenV[t] then
+            seenV[t] = true
+            verTexts[#verTexts + 1] = string.format("%s=%q visible=%s", d:GetFullName(), t:sub(1, 110), tostring(d.Visible))
+          end
+        end
+      end
+    end
+  end
+end
+add("version/remnant texts found=" .. #verTexts)
+for i = 1, math.min(#verTexts, 10) do add("  " .. verTexts[i]) end
+if #verTexts == 0 and pg then
+  local rh = pg:FindFirstChild("RHud")
+  if rh then
+    local shown = 0
+    for _, d in ipairs(rh:GetDescendants()) do
+      if (d:IsA("TextLabel") or d:IsA("TextButton")) and type(d.Text) == "string" and #d.Text > 0 then
+        add(string.format("  RHud %s=%q", d.Name, d.Text:sub(1, 90)))
+        shown = shown + 1
+        if shown >= 12 then break end
+      end
+    end
+  end
+end
 
 section("CONFIG remnant_config.json")
 local cfgRaw = nil
@@ -232,6 +265,7 @@ end
 local gen = {}
 getgenv()._vny_diag_gen = gen
 local trace = {}
+local wrap_map = nil
 local MAXL = 1200
 local lastPing = 0
 local function getPing()
@@ -306,6 +340,62 @@ if cr then
     return nil
   end)
 end
+-- Hook guard entry points: logs who called SetBlockHeld/StartBlocking/StopBlocking.
+-- A remnant tap calls IC.SetBlockHeld(true,"Shared") / (false); manual block calls come
+-- from InputDispatcher with src="Block" (or via VIM right-click). Caller frame included.
+do
+  local function tb_src()
+    local ok, tb = pcall(function() return debug.traceback("", 1) end)
+    if not ok or type(tb) ~= "string" then return "" end
+    local n = 0
+    for l in tb:gmatch("[^\r\n]+") do
+      n = n + 1
+      if n == 3 then return tostring(l):gsub("^%s+", ""):sub(1, 150) end
+    end
+    return ""
+  end
+  local function wrap_fn(obj, key, label)
+    if type(obj) ~= "table" or type(obj[key]) ~= "function" then return end
+    local reg = wrap_map[obj]
+    if not reg then reg = {}; wrap_map[obj] = reg end
+    if reg[key] then return end
+    local orig = obj[key]
+    reg[key] = orig
+    obj[key] = function(...)
+      local args = table.pack(...)
+      local res = table.pack(orig(...))
+      local h = getgenv and getgenv()._vny_diag_hook
+      if h then
+        local parts = {}
+        for i = 1, math.min(args.n, 3) do
+          local v = args[i]
+          if type(v) == "boolean" or type(v) == "number" or type(v) == "string" then
+            parts[#parts + 1] = tostring(v)
+          elseif v == nil then
+            parts[#parts + 1] = "nil"
+          else
+            parts[#parts + 1] = typeof(v)
+          end
+        end
+        pcall(h, label, table.concat(parts, ","), tb_src())
+      end
+      return table.unpack(res, 1, res.n)
+    end
+  end
+  if getgenv and type(getgenv) == "function" then
+    local g = getgenv()
+    if type(g._vny_diag_wrapmap) ~= "table" then g._vny_diag_wrapmap = setmetatable({}, { __mode = "k" }) end
+    wrap_map = g._vny_diag_wrapmap
+    g._vny_diag_hook = function(label, desc, src)
+      tlog("HOOK " .. tostring(label) .. "(" .. tostring(desc) .. ")" .. (src ~= "" and (" @ " .. tostring(src)) or ""))
+      flushTrace()
+    end
+    wrap_fn(IC, "SetBlockHeld", "IC.SetBlockHeld")
+    wrap_fn(IC, "HandleDefensePress", "IC.HandleDefensePress")
+    wrap_fn(WC, "StartBlocking", "WC.StartBlocking")
+    wrap_fn(WC, "StopBlocking", "WC.StopBlocking")
+  end
+end
 task.spawn(function()
   lastPing = getPing()
   local lb, lh, lc
@@ -329,7 +419,7 @@ task.spawn(function()
   end
 end)
 section("TRACE INSTALLED")
-add("Passive trace is running (remnant_diag_trace.txt). Fight / test for ~30s, then run this same diagnostic script again and send the new report (previous trace section + PREVIOUS TRACE will contain the fight).")
+add("Passive trace is running (remnant_diag_trace.txt): STATE toggles, combat remotes and HOOK lines for SetBlockHeld/StartBlocking/StopBlocking (src + caller). Fight / test for ~30s (do NOT hold right-click manually), then run this same diagnostic script again and send the new report + remnant_diag_trace.txt.")
 
 local report = table.concat(out, "\n")
 if type(setclipboard) == "function" then pcall(setclipboard, report) end
