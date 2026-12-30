@@ -177,7 +177,14 @@ async function oauthCredentialProbe() {
             let data = null;
             try { data = await res.json(); } catch {}
             const errCode = (data && data.error) || ('http_' + res.status);
-            result = { ok: errCode === 'invalid_grant', error: errCode };
+            const retryAfter = res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-after') || null;
+            result = {
+                ok: errCode === 'invalid_grant',
+                error: errCode,
+                status: res.status,
+                desc: String((data && data.error_description) || '').slice(0, 120),
+                retry_after: retryAfter
+            };
         } catch (e) {
             result = { ok: false, error: 'network_' + String(e && e.message || e).slice(0, 80) };
         }
@@ -677,7 +684,8 @@ app.get('/auth/discord/callback', async (req, res) => {
         try { tokenData = await tokenRes.json(); } catch {}
         if (!tokenRes.ok || !tokenData || !tokenData.access_token) {
             const errCode = (tokenData && (tokenData.error || tokenData.message)) || ('http_' + tokenRes.status);
-            console.log(`[auth] token exchange failed: status=${tokenRes.status} error=${errCode} desc=${(tokenData && tokenData.error_description) || ''} redirect=${DISCORD_REDIRECT}`);
+            const retryAfter = tokenRes.headers.get('retry-after') || tokenRes.headers.get('x-ratelimit-reset-after') || '';
+            console.log(`[auth] token exchange failed: status=${tokenRes.status} error=${errCode} desc=${(tokenData && tokenData.error_description) || ''} retry_after=${retryAfter} redirect=${DISCORD_REDIRECT}`);
             return res.redirect('/auth/login?err=token&detail=' + encodeURIComponent(String(errCode).slice(0, 40)));
         }
 
