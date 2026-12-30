@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.64
-    v5.64: input hardening - watchdog tap release, native held-flag failsafe, InputDispatcher Touch fallback on PC, immediate undo of refused presses, HUD weapon-sheathed warning
+    VNY // REMNANT v5.65
+    v5.65: auto parry forces reactive unsheathe (independent of auto_unsheathe toggle), robust input path detection on quirky executors, InputDispatcher Equip draw, mobile touch rescan
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1503,6 +1503,45 @@ end
 -- game uses custom TouchControls ScreenGui, NOT CAS for combat
 local _mob = { block = nil, dodge = nil, equip = nil, ready = false }
 
+-- v5.65: retry discovery while block button is missing (TouchControls can appear late,
+-- e.g. after spawn/respawn or after the first UI rebuild)
+if _isMobile then
+    task.spawn(function()
+        task.wait(6)
+        while S.running and _mob.block == nil do
+            local pg2 = LP:FindFirstChild("PlayerGui")
+            if pg2 then
+                pcall(function()
+                    local tc = pg2:FindFirstChild("TouchControls")
+                    local roots = {}
+                    if tc then roots[#roots + 1] = tc end
+                    for _, sg in ipairs(pg2:GetChildren()) do
+                        if sg:IsA("ScreenGui") and sg.Name ~= "TouchControls" then roots[#roots + 1] = sg end
+                    end
+                    for _, root in ipairs(roots) do
+                        for _, d in ipairs(root:GetDescendants()) do
+                            if d:IsA("GuiObject") and d.Visible and d.AbsoluteSize.X > 20 and d.AbsoluteSize.Y > 20 then
+                                local n = d.Name:lower()
+                                if not _mob.block and (n:match("block") or n:match("guard") or n:match("parry") or n:match("defend")) then
+                                    _mob.block = d
+                                elseif not _mob.dodge and (n:match("dodge") or n:match("roll") or n:match("dash")) then
+                                    _mob.dodge = d
+                                elseif not _mob.equip and (n:match("equip") or n:match("sheathe") or n:match("weapon") or n:match("draw")) then
+                                    _mob.equip = d
+                                end
+                            end
+                        end
+                        if _mob.block then break end
+                    end
+                end)
+            end
+            if _mob.block then break end
+            task.wait(1.5)
+        end
+        _mob.ready = true
+    end)
+end
+
 if _isMobile then
     task.spawn(function()
         task.wait(4)
@@ -1760,14 +1799,15 @@ local function _raw_release(reason)
     -- (executor quirks / errors in StopBlocking). Only clears when we owned the press.
     if G.ic_owned and G.ic then
         pcall(function()
-            if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true then
-                if type(G.ic.SetBlockHeld) == "function" then
-                    pcall(function() G.ic.SetBlockHeld(false) end)
-                end
-                if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
-                    and type(G.ic.HandleBlockEnd) == "function" then
-                    pcall(function() G.ic.HandleBlockEnd() end)
-                end
+            if type(G.ic.SetBlockHeld) == "function" then G.ic.SetBlockHeld(false) end
+        end)
+        pcall(function()
+            local hok, hv = pcall(function()
+                if type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
+                return false
+            end)
+            if (not hok) or hv ~= false then
+                if type(G.ic.HandleBlockEnd) == "function" then G.ic.HandleBlockEnd() end
             end
         end)
         G.ic_owned = false
@@ -1808,30 +1848,39 @@ local function press_block(reason)
     if G.ic then
         local ok = pcall(function() G.ic.SetBlockHeld(true, "Shared") end)
         if ok then
+            -- only an explicit false from IsBlockHeld means the native press did not register;
+            -- errors/nil on quirky executors trust the native call instead of dropping to VIM
             local held = true
-            pcall(function()
-                if type(G.ic.IsBlockHeld) == "function" then held = G.ic.IsBlockHeld() == true end
+            local hok, hv = pcall(function()
+                if type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
+                return nil
             end)
+            if hok and hv == false then held = false end
             if held then G.path = "ic"; G.ic_owned = true end
         end
     end
     if G.path == nil and _inputDispatcher then
         -- game InputDispatcher synthetic Touch route (Touch.shared=true): invokes the same
         -- Block action -> InputController.SetBlockHeld(true, "Shared") without VIM; works on PC too
-        local ok = pcall(function() _inputDispatcher.Touch("Block", true) end)
-        if ok then
-            local held = false
-            pcall(function()
-                if G.ic and type(G.ic.IsBlockHeld) == "function" then
-                    held = G.ic.IsBlockHeld() == true
-                end
+        local tok, tres = pcall(function() return _inputDispatcher.Touch("Block", true) end)
+        if tok and tres == true then
+            local held, known = false, false
+            local hok, hv = pcall(function()
+                if G.ic and type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
+                return nil
             end)
-            if not held and WC then pcall(function() held = WC.IsBlocking() == true end) end
-            if held then
+            if hok and hv ~= nil then known = true; held = hv == true end
+            if not known and WC then
+                local bok, bv = pcall(function() return WC.IsBlocking() end)
+                if bok and bv ~= nil then known = true; held = bv == true end
+            end
+            if held or not known then
                 G.path = "disp"; G.ic_owned = true
             else
                 pcall(function() _inputDispatcher.Touch("Block", false) end)
             end
+        elseif tok then
+            pcall(function() _inputDispatcher.Touch("Block", false) end)
         end
     end
     if G.path == nil then
@@ -1849,7 +1898,11 @@ local function press_block(reason)
             pcall(mouse2press)
         end
     end
-    if G.path == nil then return false end
+    if G.path == nil then
+        G.input_fail_at = tick()
+        return false
+    end
+    G.input_ok_at = tick()
     G.down = true
     G.down_at = tick()
     -- TAP-ONLY (pistol-style): key is released after a short 60ms pulse; the game's
@@ -1870,9 +1923,10 @@ local function press_block(reason)
     -- (sheathed / recovery / stun / action lock), undo the key at once instead of leaving
     -- it held until the unconfirmed-press retry (source of held=true block=false pulses)
     if (G.path == "ic" or G.path == "disp") and WC then
-        local started = false
-        pcall(function() started = WC.IsBlocking() == true end)
-        if not started then
+        -- only an EXPLICIT false from IsBlocking means the game refused the guard;
+        -- if the executor errors/nils the call, trust the successful native press
+        local vok, vblk = pcall(function() return WC.IsBlocking() end)
+        if vok and vblk == false then
             G.tap_release_at = 0
             _raw_release("press_refused")
             return false
@@ -2165,19 +2219,24 @@ do
 end
 
 local _last_unsheathe = 0  -- prevent spamming
-function press_unsheathe()
-    if not C.auto_unsheathe or not S.is_active() then return end
+function press_unsheathe(force)
+    -- reactive parry draw ignores the auto_unsheathe toggle: without a drawn weapon
+    -- the game cannot block at all, so auto parry would otherwise be silently dead
+    if (not force and not C.auto_unsheathe) or not S.is_active() then return end
     local now = tick()
     if now - _last_unsheathe < 0.4 then return end  -- cooldown: don't spam equip
     _last_unsheathe = now
-    if _isMobile and _inputDispatcher then
-        pcall(function()
-            _inputDispatcher.Touch("Equip", true)
+    if _inputDispatcher then
+        -- game Equip action -> InputController.HandleWeaponToggle (works PC + mobile, no VIM)
+        local tok, tres = pcall(function() return _inputDispatcher.Touch("Equip", true) end)
+        if tok and tres then
             task.delay(0.08, function()
                 pcall(function() _inputDispatcher.Touch("Equip", false) end)
             end)
-        end)
-        return
+            return
+        elseif tok then
+            pcall(function() _inputDispatcher.Touch("Equip", false) end)
+        end
     end
     if _isMobile and _mob and _mob.equip and mob_tap then
         pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
@@ -2555,7 +2614,7 @@ function guard_tick(now)
                 G.reblock_press_at = now + 0.03
             end
         else
-            press_unsheathe()
+            press_unsheathe(true)
             G.reblock_press_at = now + 0.05
         end
     end
@@ -2587,7 +2646,7 @@ function guard_tick(now)
                 end
             end
         elseif not guard_drawn() then
-            press_unsheathe()
+            press_unsheathe(true)
         end
     end
 
@@ -4796,11 +4855,27 @@ local function combat_tick()
     local parry_ok = C.parry_on and not S.pvp_safe
     if not parry_ok and not C.dodge_on then return end
 
-    -- cache sheathed state once per frame (not per entity)
-    local sheathed_this_frame = C.auto_unsheathe and is_weapon_sheathed() or false
+    -- cache sheathed state once per frame (not per entity); reactive parry draw is
+    -- forced even when auto_unsheathe is off (block is impossible while sheathed)
+    local sheathed_this_frame = is_weapon_sheathed() or false
 
-    -- auto unsheathe is reactive only: drawn on an actual incoming attack
-    -- (combat_parry_block.lua / guard_tick), never just because someone is nearby.
+    -- pre-emptive unsheathe: draw weapon when ANY enemy is within range
+    -- this ensures weapon is ready BEFORE attack detection (no timing penalty)
+    if sheathed_this_frame and #S.combat_ents > 0 then
+        local any_close = false
+        for _, ent in ipairs(S.combat_ents) do
+            local er = hrp(ent.char)
+            if er and mag(mp, er.Position) <= C.scan_range and should_react(ent.char) then
+                any_close = true
+                break
+            end
+        end
+        if any_close then
+            press_unsheathe(true)
+            sheathed_this_frame = false  -- assume draw will register by next frame
+            dbg("PRE-EMPTIVE UNSHEATHE: enemy in range")
+        end
+    end
 
     -- detect our own weapon + draw state (for matchup overlay and combo order reset)
     if S.fn % 6 == 0 then
@@ -4869,7 +4944,7 @@ local function combat_tick()
             wu.parried = true
             S.last_p = now
             S.parries += 1
-            if sheathed_this_frame then press_unsheathe() end
+            if sheathed_this_frame then press_unsheathe(true) end
             guard_request_now(wu.time + fire_at + 0.12, "pistol_windup")
             dbg(fmt("PISTOL WINDUP d=%.0f e=%.3f trig=%.3f", dist, elapsed, trigger_time))
         end
@@ -5427,7 +5502,7 @@ local function combat_tick()
                     end
                 end
                 -- reactive auto-unsheathe: only because an attack can actually reach us
-                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+                if sheathed_this_frame then press_unsheathe(true) end
             end
 
             -- feint check (inner fallback; pre-scan usually handles it)
@@ -5494,6 +5569,10 @@ local function combat_tick()
                 continue
             end
 
+            -- reactive parry draw: start equipping as soon as a reachable swing exists,
+            -- giving the draw animation ~lead time before the guard press is due
+            if sheathed_this_frame and parry_ok then press_unsheathe(true) end
+
             -- face focus: defer the actual CFrame snap to the most imminent attacker
             if parry_ok and C.face_enemy then
                 local snap_now = C.instant_face or (t_contact <= FACE_SNAP_WINDOW)
@@ -5523,7 +5602,7 @@ local function combat_tick()
             if C.dodge_on and C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
                 and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true
-                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+                if sheathed_this_frame then press_unsheathe(true) end
                 S.last_d = now
                 S.dodges += 1
                 press_dodge()
@@ -5545,7 +5624,7 @@ local function combat_tick()
                 S.last_parry_atk[ent.char.Name] = { weapon = atk.weapon, name = atk.name }
                 S.last_p = now
                 S.parries += 1
-                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+                if sheathed_this_frame then press_unsheathe(true) end
                 dbg(fmt("GUARD REQ #%d %s.%s p%d @%.0fms d=%.0f c=%.1f win=[%.0f..%.0f]ms",
                     S.parries, atk.weapon, atk.name, phase, tp * 1000, ent_dist, approach,
                     (win_start_real - now) * 1000, (win_end_real - now) * 1000))
@@ -5560,7 +5639,7 @@ local function combat_tick()
                 end
             elseif C.dodge_on and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true  -- dodge covers everything, no phase 2 needed
-                if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
+                if sheathed_this_frame then press_unsheathe(true) end
                 S.last_d = now
                 S.dodges += 1
                 press_dodge()
@@ -7388,7 +7467,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.64 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.65 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8776,7 +8855,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.64 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.65 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9096,7 +9175,11 @@ build_hud = function()
                 elseif S.pvp_safe then
                     lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
                     plain[#plain + 1] = "Parry OFF: safe zone"
-                elseif not C.auto_unsheathe then
+                elseif G and G.input_fail_at and (not G.input_ok_at or G.input_fail_at > G.input_ok_at)
+                    and (tick() - G.input_fail_at) < 4 then
+                    lines[#lines + 1] = '<font color="#e5484d">Parry OFF: input unavailable</font>'
+                    plain[#plain + 1] = "Parry OFF: input unavailable"
+                else
                     local wdrawn = true
                     if WC then pcall(function() wdrawn = WC.IsWeaponDrawn() == true end) end
                     if not wdrawn then
@@ -9234,4 +9317,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.64 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.65 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
