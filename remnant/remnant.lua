@@ -19,8 +19,6 @@ local warn = function() end
 local _real_warn = warn
 local print = function() end
 local writefile = writefile or function() end  -- config persistence only (no debug/disk trace)
-local appendfile = function() end
-local delfile = function() end
 
 -- singleton guard: if a previous REMNANT instance is still alive in this
 -- executor environment, tear it down before this instance connects anything
@@ -129,12 +127,10 @@ end)
 
 ------------ constants (from CombatConfig RE) ------------
 local DEFLECT_WINDOW = 0.18
-local BLOCK_HOLD     = 0.22  -- hold = deflect window + 40ms safety, no more
 local PARRY_CD       = 0.05  -- minimal spacing between guard presses
 local DODGE_LEAD     = 0.20
 local DODGE_CD       = 0.40
 local DETECT_FRESH   = 0.18  -- wider window to catch animation starts reliably
-local MAX_BLOCK_HOLD = 1.2   -- safety: force-release if block stuck longer than this
 
 -- parry lead: block pressed this many seconds BEFORE hit arrives
 -- lower = block closer to hit = MORE post-hit deflect margin
@@ -586,16 +582,6 @@ for _, atk in pairs(ATTACKS) do ATTACK_BY_NAME[atk.weapon .. "." .. atk.name] = 
 
 ------------ combat constants (from RE: CombatConfig) ------------
 -- BLOCK_ARC + DEFLECT_WINDOW confirmed from game code, others from RE analysis
-local RE_BLOCK_ARC_DEGREES   = 210       -- server block arc (confirmed)
-local RE_FEINT_WINDOW_PCT    = 0.5       -- first 50% of attack is feintable
-local RE_GUARD_BREAK_DUR     = 2.0       -- guard break stun duration (seconds)
-local RE_MAX_EXHAUSTION      = 100       -- maximum exhaustion value
-local RE_WHIFF_ENDLAG        = 0.4       -- v0.2: was 0.5, confirmed 0.4 from precision dump
-local RE_UNBLOCK_ENDLAG_ATK  = 0.1       -- attack endlag after releasing block
-local RE_SIDESTEP_IFRAMES    = 1.0       -- sidestep has 100% iframe coverage
-local RE_DODGE_IFRAMES       = 0.8       -- roll dodge has 80% iframe coverage
-local RE_LUNGE_MAX_SPEED     = 20        -- max lunge approach speed (studs/s)
-local RE_DODGE_COOLDOWN      = 0.3       -- dodge cooldown (seconds)
 
 ------------ state ------------
 local S = {
@@ -662,9 +648,6 @@ local function hp_col(pct)
     if pct > 0.6 then return T.pos elseif pct > 0.3 then return T.warn else return T.neg end
 end
 
-local function tw(obj, props, dur)
-    TweenService:Create(obj, TweenInfo.new(dur or 0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
-end
 
 local function dbg(...)
     if C.debug then print("[vny:dbg]", ...) end
@@ -695,6 +678,8 @@ end
 -- no match = NameL.Text == "" or Strip not visible
 
 -- one-shot PitHud structure dump (fires once per session when debug on)
+local classify_pit_mode, pit_status_suffix, detect_arena_gui
+do
 local _pit_dumped = false
 
 -- pit mode classification: raw header text -> { short, full, color }
@@ -716,7 +701,7 @@ local PIT_MODE_KEYS = {}
 for k in pairs(PIT_MODES) do PIT_MODE_KEYS[#PIT_MODE_KEYS + 1] = k end
 table.sort(PIT_MODE_KEYS, function(a, b) return #a > #b end)
 
-local function classify_pit_mode(raw)
+function classify_pit_mode(raw)
     if raw == nil or raw == "" then return nil end
     raw = string.upper(tostring(raw))
     local m = PIT_MODES[raw]
@@ -744,7 +729,7 @@ local function pit_phase_label(phase)
     return phase ~= "" and string.upper(phase) or ""
 end
 
-local function pit_status_suffix()
+function pit_status_suffix()
     local phase = S.pit_phase or ""
     local secs = S.pit_seconds
     if phase ~= "" and type(secs) == "number" and (phase == "LIVE" or phase == "GET READY") then
@@ -982,14 +967,14 @@ local function update_pvp_safe()
     S.pvp_safe = safe
 end
 
-local function detect_arena_gui()
+function detect_arena_gui()
     detect_arena_gui_inner()
     update_pvp_safe()
+end
 end
 
 ------------ threat + weapon state ------------
 -- walk speed estimate (roblox default = 16). used for threat range calc
-local WALK_SPEED = 16
 
 -- facing dot: how much the enemy is facing toward target_pos (1=directly, 0=perpendicular, -1=away)
 -- flattened to XZ plane (Y irrelevant for melee facing)
@@ -1163,8 +1148,6 @@ task.spawn(function()
 end)
 
 ------------ input ------------
-local block_release_at = 0  -- timestamp when block should release
-local block_press_at   = 0  -- timestamp when block was last pressed (for deflect age check)
 
 ------------ mobile: touch_reset + button discovery ------------
 -- resets LastInputType to Touch after VIM mouse/key events
@@ -1293,9 +1276,11 @@ end
 --   * PC input: VIM right mouse (button 1) only (never InputDispatcher.Touch on PC: it can
 --     leave HeldActions counts stuck). Mobile: InputDispatcher.Touch (native path).
 
-local block_release_at = 0  -- tick() of last hard guard release (used by smart counter)
-local _repress_at = 0       -- legacy compat (v6 never schedules delayed repress)
-local _repress_hold = 0
+local block_release_at, _repress_at, _repress_hold, G, force_release_block, guard_demand, guard_request_now, guard_future_pending, press_unsheathe, guard_tick, press_dodge
+do
+block_release_at = 0  -- tick() of last hard guard release (used by smart counter)
+_repress_at = 0       -- legacy compat (v6 never schedules delayed repress)
+_repress_hold = 0
 
 local RStorage = game:GetService("ReplicatedStorage")
 local WC = nil
@@ -1313,7 +1298,7 @@ do
     end)
 end
 
-local G = {
+G = {
     trace_lines = {},
     down = false, down_at = 0, up_at = 0,
     blocking = false, was_blocking = false, raised_at = 0,
@@ -1489,7 +1474,7 @@ local function press_block(reason)
     gtrace(("PRESS #%d %s"):format(G.press_count, G.last_press_reason))
 end
 
-local function force_release_block()
+function force_release_block()
     G.reblock_release_at = 0
     G.reblock_press_at = 0
     G.hold_until = 0
@@ -1504,7 +1489,7 @@ local function heartbeat_block_tick(_now) end
 
 -- register a hit-window demand: press_at = when a fresh raise should happen,
 -- win_start/win_end = contact window of the phase (local tick()).
-local function guard_demand(key, press_at, win_start, win_end, label, opts)
+function guard_demand(key, press_at, win_start, win_end, label, opts)
     if not C.parry_on or S.pvp_safe then return nil end
     local now = tick()
     opts = opts or {}
@@ -1552,7 +1537,7 @@ local function guard_abort_attack(attack_key, now, why)
 end
 
 local _guard_now_seq = 0
-local function guard_request_now(win_end, label)
+function guard_request_now(win_end, label)
     if not C.parry_on or S.pvp_safe then return nil end
     _guard_now_seq = _guard_now_seq + 1
     local now = tick()
@@ -1562,7 +1547,7 @@ end
 
 -- true when a future hit window is still pending (used by smart-counter to avoid
 -- attacking into a Naginata phase 2 / second attacker)
-local function guard_future_pending(now)
+function guard_future_pending(now)
     now = now or tick()
     for _, d in pairs(G.demands) do
         if d.win_end >= now + 0.05 and d.win_start > now + 0.03 then
@@ -1718,7 +1703,7 @@ do
 end
 
 local _last_unsheathe = 0  -- prevent spamming
-local function press_unsheathe()
+function press_unsheathe()
     if not C.auto_unsheathe then return end
     local now = tick()
     if now - _last_unsheathe < 0.4 then return end  -- cooldown: don't spam equip
@@ -1747,7 +1732,7 @@ local function press_unsheathe()
 end
 
 -- called every frame from combat_tick (also twice: before/after demand registration)
-local function guard_tick(now)
+function guard_tick(now)
     if not C.parry_on or S.pvp_safe then
         if G.down then _raw_release(S.pvp_safe and "pvp_safe" or "parry_off") end
         G.hold_until = 0
@@ -2027,7 +2012,7 @@ local function guard_tick(now)
     end
 end
 
-local function press_dodge()
+function press_dodge()
     if _isMobile and _inputDispatcher then
         pcall(function()
             _inputDispatcher.Touch("Dodge", true)
@@ -2049,6 +2034,7 @@ local function press_dodge()
     elseif keypress then
         keypress(0x43); task.delay(0.08, function() keyrelease(0x43) end)
     end
+end
 end
 
 
@@ -2308,9 +2294,11 @@ end
 -- NO ProximityPrompts exist, NO scraps exist as separate items
 -- fragments stay in S.fragments always; ESP checks transparency before showing
 
+local is_alive, is_frag_visible
+do
 local FRAG_TAG = "RemnantScrapFragment"
 
-local function is_alive(inst)
+function is_alive(inst)
     if not inst or not inst.Parent then return false end
     local ok, r = pcall(inst.IsDescendantOf, inst, workspace)
     return ok and r
@@ -2318,7 +2306,7 @@ end
 local is_valid_frag = is_alive
 
 -- check if a fragment is currently visible (spawned, collectible)
-local function is_frag_visible(inst)
+function is_frag_visible(inst)
     if not is_alive(inst) then return false end
     if inst:IsA("BasePart") then return inst.Transparency < 0.5 end
     local part = inst:FindFirstChildWhichIsA("BasePart", true)
@@ -2590,6 +2578,7 @@ task.spawn(function()
         task.wait(0.25)
     end
 end)
+end
 
 ------------ ignore fragment weight (remove fragment carry sprint slow) ------------
 -- Game MovementController.UpdateFragmentCount(n) feeds MovementRules.Speed:
@@ -2682,6 +2671,8 @@ end
 
 local get_weapon_name  -- forward declaration (defined in weapon detection section)
 
+local WEAPON_EXH_ON_PARRY, ZOMBIE_KNOWN_HIT_TP, _npc_marker_tp, _npc_hit_tp, _npc_record_hit, _counter_backoff_until, _counter_fire_time, _counter_last_attacker, _counter_next_allowed
+do
 ------------ smart auto-counter (weapon-aware + exhaustion-aware) ------------
 -- DeflectSuccess args (verified in-game 2026-12-28):
 --   a1 = attacker character name (string)
@@ -2709,7 +2700,7 @@ local WEAPON_FASTEST_COMBO = {
 }
 
 -- exhaustion cost when OUR attack gets parried (current combat patch values)
-local WEAPON_EXH_ON_PARRY = { Katana = 17, Naginata = 22, Pistol = 15 }
+WEAPON_EXH_ON_PARRY = { Katana = 17, Naginata = 22, Pistol = 15 }
 local SMART_BACKOFF_TIME = 3          -- seconds to pause after counter gets parried
 local COUNTER_FALLBACK_DELAY = 0.15   -- used only when no timing data exists
 local UNBLOCK_ENDLAG_ATTACK = 0.10    -- CombatConfig.UNBLOCK_ENDLAG_ATTACK
@@ -2721,11 +2712,11 @@ local COUNTER_TRACE_ON = false        -- public: never writes trace files
 local ZOMBIE_SWING_ANIM_IDS = { ["rbxassetid://100443143131164"] = true }
 -- Live dump (zombie_dump.txt): horde attack track len=2.000, hitStart keyframe at clip
 -- time 0.600 (hitEnd 0.933), speed = role AttackSpeed 0.78/1.20/1.35 -> clip-time based.
-local ZOMBIE_KNOWN_HIT_TP = { ["rbxassetid://100443143131164"] = 0.600 }
-local _npc_marker_tp = {}   -- [anim_key] = clip time of hitStart marker
-local _npc_hit_tp = {}      -- [anim_key] = clip time where the hit actually lands
+ZOMBIE_KNOWN_HIT_TP = { ["rbxassetid://100443143131164"] = 0.600 }
+_npc_marker_tp = {}   -- [anim_key] = clip time of hitStart marker
+_npc_hit_tp = {}      -- [anim_key] = clip time where the hit actually lands
 
-local function _npc_record_hit(anim_key, tp)
+function _npc_record_hit(anim_key, tp)
     if not anim_key or type(tp) ~= "number" or tp <= 0.02 then return end
     local mk = _npc_marker_tp[anim_key]
     if mk then tp = math.clamp(tp, mk, mk + 0.30) end
@@ -2768,12 +2759,12 @@ local function _ctrace(msg)
     end)
 end
 
-local _counter_backoff_until = 0       -- tick() when backoff expires
-local _counter_fire_time = 0           -- tick() when the counter attempt started
+_counter_backoff_until = 0       -- tick() when backoff expires
+_counter_fire_time = 0           -- tick() when the counter attempt started
 local _counter_last_event = 0          -- debounce duplicate DeflectSuccess events
-local _counter_last_attacker = nil     -- per-attacker counter debounce
+_counter_last_attacker = nil     -- per-attacker counter debounce
 local _counter_last_attacker_t = 0
-local _counter_next_allowed = 0        -- minimum gap between two counter attempts
+_counter_next_allowed = 0        -- minimum gap between two counter attempts
 local _counter_attack_confirmed_at = 0 -- tick() of last AttackConfirmed for our character
 local _counter_last_press_at = 0       -- tick() of last M1 press
 local _counter_last_reject = ""
@@ -3396,16 +3387,19 @@ do
         _ctrace("SETUP ERROR: " .. tostring(err))
     end
 end
+end
 
 
 -- lore system (from LoreItemData + LoreZoomConfig dump)
 -- 18 collectibles (LoreZoom_Collect) + 10 viewables (LoreZoom_View)
 -- server tracks collection via LoreCollectionSync remote (string key array)
+local LORE_DATA, is_lore_collected, lore_display_key, lore_progress
+do
 local LORE_TAG_COLLECT = "LoreZoom_Collect"
 local LORE_TAG_VIEW    = "LoreZoom_View"
 
 -- item metadata from LoreItemData module (key = instance Name)
-local LORE_DATA = {
+LORE_DATA = {
     -- collectibles (physical items you pick up)
     Coin_SancPuzzle       = { name = "Rusted Coin",          reward = 50,  kind = "collect" },
     Book_SancPuzzle       = { name = "Lost Journal",         reward = 75,  kind = "collect" },
@@ -3511,7 +3505,7 @@ pcall(function()
 end)
 
 -- check if lore key is collected/viewed
-local function is_lore_collected(key)
+function is_lore_collected(key)
     if S.lore_collected[key] then return true end
     local ok_a, attr = pcall(function() return LP:GetAttribute("Lore_" .. key) end)
     if ok_a and attr == true then S.lore_collected[key] = true; return true end
@@ -3519,13 +3513,13 @@ local function is_lore_collected(key)
 end
 
 -- get display name for lore key
-local function lore_display_key(key)
+function lore_display_key(key)
     local d = LORE_DATA[key]
     return d and d.name or key
 end
 
 -- collected/total counts (collectibles only)
-local function lore_progress()
+function lore_progress()
     local n = 0
     for key in pairs(S.lore_collected) do
         local d = LORE_DATA[key]
@@ -3705,6 +3699,7 @@ task.spawn(function()
         task.wait(15)  -- 15s interval (was 8s — lighter on performance)
     end
 end)
+end
 
 -- weapon detection (from dump: character child Model named "*Rig")
 -- KatanaRig = Katana, NaginataRig = Naginata
@@ -4557,7 +4552,9 @@ local function combat_tick()
 end
 
 ------------ esp engine ------------
-local esp_root = Instance.new("Folder")
+local esp_root, esp_was_on, clear_esp, update_esp
+do
+esp_root = Instance.new("Folder")
 esp_root.Name = "RE"; esp_root.Parent = gui_parent
 
 -- hide: toggle visibility off (instant, no instance churn)
@@ -4571,7 +4568,7 @@ local function hide_esp(key)
 end
 
 -- destroy: remove instances permanently (entity gone/dead)
-local function clear_esp(key)
+function clear_esp(key)
     local d = S.esp_data[key]
     if d then
         if d.hl then pcall(d.hl.Destroy, d.hl) end
@@ -4680,9 +4677,9 @@ local function make_frag_esp(inst)
 end
 
 -- esp state tracking for toggle optimization
-local esp_was_on = false
+esp_was_on = false
 
-local function update_esp()
+function update_esp()
     if not C.esp_on then
         -- toggle OFF: hide all instead of destroy (instant toggle)
         if esp_was_on then
@@ -5020,6 +5017,7 @@ local function update_esp()
             end
         end
     end
+end
 end
 
 ------------ unhook ------------
@@ -7809,46 +7807,8 @@ local HUD_DEFAULT_MOBILE  = { feat_x = 8, feat_y = 64, pit_y = 8 }
 local HUD_POS = nil  -- runtime positions (defaults above); dragging while menu is open updates this
 
 -- find a game GUI element by text keyword, return its outermost Frame container
-local function find_game_gui(...) -- kept for compatibility
-    local keywords = {...}
-    local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then return nil end
-    for _, desc in ipairs(pg:GetDescendants()) do
-        if (desc:IsA("TextLabel") or desc:IsA("TextButton")) then
-            local t = desc.Text or ""
-            -- skip our own GUI elements
-            local is_ours = false
-            pcall(function()
-                local sg = desc:FindFirstAncestorOfClass("ScreenGui")
-                if sg and (sg.Name == "RHud" or sg.Name == "RArenaHud" or sg.Name == "RMenu" or sg.Name == "PF") then
-                    is_ours = true
-                end
-            end)
-            if not is_ours then
-                for _, kw in ipairs(keywords) do
-                    if t:find(kw) then
-                        -- walk up to outermost Frame before ScreenGui
-                        local best = desc
-                        local p = desc.Parent
-                        while p and not p:IsA("ScreenGui") and p ~= pg do
-                            if p:IsA("Frame") or p:IsA("CanvasGroup") or p:IsA("ImageLabel") then
-                                best = p
-                            end
-                            p = p.Parent
-                        end
-                        return best
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
 
 -- cached game panel refs + re-check timer
-local _game_info_panel = nil
-local _game_arena_panel = nil
-local _panel_check_t = 0
 local _gui_inset = Vector2.new(0, 0)
 pcall(function() _gui_inset = game:GetService("GuiService"):GetGuiInset() end)
 
