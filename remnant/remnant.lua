@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.68
-    v5.68: robust input path self-healing - block-animation proof independent of WeaponController module, automatic input path cycling on failed presses (ic -> disp -> mob -> vim), weapon drawn from @WeaponDrawn attribute
+    VNY // REMNANT v5.69
+    v5.69: respawn guard reset + hitstun handling (PlayerHit releases guard, no presses while hit), VIM release held-flag failsafe, unsheathe method cycling, input path rotates after 2 failures
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1815,6 +1815,7 @@ local function guard_drawn()
         if ok and v ~= nil then
             local attr = (v == true)
             if attr then
+                G.unsheathe_try = 0
                 if WC then
                     local okw, wv = pcall(function() return WC.IsWeaponDrawn() end)
                     if okw and wv == false then G.wc_bad_until = tick() + 6 end
@@ -1859,6 +1860,16 @@ local function _raw_release(reason)
     elseif mouse2release then
         pcall(mouse2release)
     end
+    -- failsafe: never leave the native InputController held flag set after a release
+    -- (VIM mouse-up can be dropped by executors; clear the held flag directly when stuck)
+    if G.ic and not G.ic_owned then
+        pcall(function()
+            if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+                and type(G.ic.SetBlockHeld) == "function" then
+                G.ic.SetBlockHeld(false)
+            end
+        end)
+    end
     -- failsafe: never leave the native InputController held flag set from our own press
     -- (executor quirks / errors in StopBlocking). Only clears when we owned the press.
     if G.ic_owned and G.ic then
@@ -1888,6 +1899,7 @@ end
 local function press_block(reason)
     if not C.parry_on or S.pvp_safe or not S.is_active() then return false end
     if G.down then return false end
+    if (G.hit_until or 0) > tick() then return false end
     local was_blocking = false
     if WC then pcall(function() was_blocking = WC.IsBlocking() == true end) end
     guard_unblock_native()
@@ -2266,6 +2278,24 @@ do
                 end
             end)
         end
+        local ph = cr:FindFirstChild("PlayerHit")
+        if ph then
+            S.conns.guard_playerhit = ph.OnClientEvent:Connect(function(attacker_name, kind, info)
+                local my = LP.Character
+                local victim = type(info) == "table" and info.victim or nil
+                if victim ~= nil and victim ~= my then return end
+                local now = tick()
+                G.hit_until = now + 0.28
+                G.last_combat_at = now
+                G.last_contact_at = now
+                if G.down then _raw_release("hit") end
+                -- a hit interrupts the swing that was being guarded: drop current-phase demands
+                for k, d in pairs(G.demands) do
+                    if not d.contact and d.win_start <= now + 0.05 then G.demands[k] = nil end
+                end
+                gtrace(fmt("PLAYERHIT %s kind=%s -> hitstun", tostring(attacker_name), tostring(kind)))
+            end)
+        end
         local brr = cr:FindFirstChild("BlockReleaseResolved")
         if brr then
             S.conns.guard_release_resolved = brr.OnClientEvent:Connect(function(ch, counter, entries, flag)
@@ -2285,32 +2315,60 @@ function press_unsheathe(force)
     local now = tick()
     if now - _last_unsheathe < 0.4 then return end  -- cooldown: don't spam equip
     _last_unsheathe = now
-    if _inputDispatcher then
-        -- game Equip action -> InputController.HandleWeaponToggle (works PC + mobile, no VIM)
+    G.unsheathe_try = (G.unsheathe_try or 0) + 1
+    -- cycle methods across attempts: a method may silently fail on some executors/states
+    local ord = _isMobile and { "disp", "mob", "vim", "key" } or { "vim", "disp", "key" }
+    local meth = ord[((G.unsheathe_try - 1) % #ord) + 1]
+    if meth == "disp" and _inputDispatcher then
         local tok, tres = pcall(function() return _inputDispatcher.Touch("Equip", true) end)
-        if tok and tres then
-            task.delay(0.08, function()
-                pcall(function() _inputDispatcher.Touch("Equip", false) end)
-            end)
-            return
-        elseif tok then
+        task.delay(0.08, function()
             pcall(function() _inputDispatcher.Touch("Equip", false) end)
-        end
+        end)
+        if tok and tres then return end
+    elseif meth == "mob" and _mob and _mob.equip and mob_tap then
+        pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
+        return
+    elseif meth == "vim" and VIM then
+        pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
+            task.delay(0.08, function()
+                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.One, false, game) end)
+            end)
+        end)
+        return
+    elseif meth == "key" and keypress then
+        pcall(function()
+            keypress(0x31)
+            task.delay(0.08, function() pcall(function() keyrelease(0x31) end) end)
+        end)
+        return
+    end
+    -- chosen method unavailable or blocked: one immediate fallback
+    if meth ~= "vim" and VIM then
+        pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
+            task.delay(0.08, function()
+                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.One, false, game) end)
+            end)
+        end)
+    elseif meth ~= "disp" and _inputDispatcher then
+        local tok, tres = pcall(function() return _inputDispatcher.Touch("Equip", true) end)
+        task.delay(0.08, function()
+            pcall(function() _inputDispatcher.Touch("Equip", false) end)
+        end)
+        if tok and tres then return end
     end
     if _isMobile and _mob and _mob.equip and mob_tap then
         pcall(function() mob_tap(_mob.equip, T_EQUIP) end)
         return
     end
-    if VIM then
-        VIM:SendKeyEvent(true, Enum.KeyCode.One, false, game)
-        task.delay(0.08, function()
-            VIM:SendKeyEvent(false, Enum.KeyCode.One, false, game)
+    if keypress then
+        pcall(function()
+            keypress(0x31)
+            task.delay(0.08, function() pcall(function() keyrelease(0x31) end) end)
         end)
-    elseif keypress then
-        keypress(0x31); task.delay(0.08, function() keyrelease(0x31) end)
     end
 end
-
 -- called every frame from combat_tick (also twice: before/after demand registration)
 function guard_tick(now)
     if not C.parry_on or S.pvp_safe or not S.is_active() then
@@ -2439,6 +2497,8 @@ function guard_tick(now)
         G.input_ok_at = now
         G.input_fail_at = 0
         G.press_fail_streak = 0
+        G.fail_path = nil
+        G.fail_path_streak = 0
         G.wc_bad_until = 0
         gtrace("RAISED " .. tostring(G.path_used or ""))
     elseif not blocking and G.was_blocking then
@@ -2467,11 +2527,22 @@ function guard_tick(now)
                 if d.press_at < now + 0.025 then d.press_at = now + 0.025 end
             end
         end
-        -- this input path did not raise the guard: rotate to the next path next press
+        -- this input path did not raise the guard: after 2 consecutive failures rotate
+        -- to the next path (one transient refusal keeps the current path)
         local failed = G.path_used or G.path
         if failed then
-            for idx, p in ipairs(G.path_order) do
-                if p == failed then G.path_start = (idx % #G.path_order) + 1; break end
+            if G.fail_path == failed then
+                G.fail_path_streak = (G.fail_path_streak or 0) + 1
+            else
+                G.fail_path = failed
+                G.fail_path_streak = 1
+            end
+            if G.fail_path_streak >= 2 then
+                for idx, p in ipairs(G.path_order) do
+                    if p == failed then G.path_start = (idx % #G.path_order) + 1; break end
+                end
+                G.fail_path = nil
+                G.fail_path_streak = 0
             end
         end
         G.press_fail_streak = (G.press_fail_streak or 0) + 1
@@ -2816,6 +2887,18 @@ task.spawn(function()
                 end)
             end
             G.ic_owned = false
+        elseif G.up_at and (now - G.up_at) <= 0.20 and G.ic then
+            -- release just happened; if a non-native path (vim/evt/mob) left the game's held
+            -- flag set, clear it now instead of leaving defense held
+            pcall(function()
+                if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true then
+                    pcall(function() G.ic.SetBlockHeld(false) end)
+                    if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+                        and type(G.ic.HandleBlockEnd) == "function" then
+                        pcall(function() G.ic.HandleBlockEnd() end)
+                    end
+                end
+            end)
         end
     end
 end)
@@ -4871,6 +4954,33 @@ end
 local function combat_tick()
     if not S.is_active() then S.running = false; return end
     local me = LP.Character
+    -- respawn / character swap: reset synthetic input + guard state so a new character
+    -- never inherits a stale path, held flag, hitstun timer or pending demands
+    if me and S._guard_char ~= me then
+        if S._guard_char ~= nil then
+            force_release_block()
+            pcall(function()
+                if G.ic then
+                    if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+                        and type(G.ic.SetBlockHeld) == "function" then
+                        G.ic.SetBlockHeld(false)
+                    end
+                end
+            end)
+            pcall(function()
+                if VIM then VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end
+            end)
+            G.path = nil; G.ic_owned = false; G.path_used = nil; G.path_start = 1
+            G.fail_path = nil; G.fail_path_streak = 0; G.press_fail_streak = 0
+            G.wc_bad_until = 0; G.press_unconfirmed_since = 0; G.hit_until = 0
+            G.tap_release_at = 0; G.tap_key = nil
+            G.reblock_release_at = 0; G.reblock_press_at = 0
+            G.input_fail_at = 0; G.input_ok_at = 0
+            G.unsheathe_try = 0
+            S.tracking = {}
+        end
+        S._guard_char = me
+    end
     if not me or not alive(me) then
         -- release block if held when dead/no character
         if G.down then force_release_block() end
@@ -7536,7 +7646,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.68 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.69 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8924,7 +9034,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.68 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.69 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9282,8 +9392,8 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.68</font>'
-                plain[#plain + 1] = "VNY v5.68"
+                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.69</font>'
+                plain[#plain + 1] = "VNY v5.69"
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9388,4 +9498,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.68 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.69 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
