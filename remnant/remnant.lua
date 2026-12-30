@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.60
-    v5.60: universal guard cleanup - dead/despawned attackers pruned, stopped/canceled attack animations pruned (future immediately, current after 3 misses), hold cut to 20ms
+    VNY // REMNANT v5.61
+    v5.61: TAP-ONLY parry - 60ms key pulse, game deferred release keeps the 0.18s deflect window; no held guard, no rolling refresh, no block hold through follow-up phases
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1619,6 +1619,7 @@ G = {
     last_guard_caught_at = 0,
     last_combat_at = 0,
     hold_until = 0,
+    tap_release_at = 0,            -- tap-only: pulse release timer (key up ~60ms after press)
     last_contact_at = 0,           -- last DeflectSuccess / BlockImpact / GuardCaught / Secbox hit
     demands = {},
     look = {},
@@ -1731,6 +1732,7 @@ local function _raw_release(reason)
     G.path = nil
     G.touch_btn = nil
     G.down = false
+    G.tap_release_at = 0
     G.up_at = tick()
     G.last_release_reason = reason or ""
     gtrace(("RELEASE %s"):format(G.last_release_reason))
@@ -1789,12 +1791,14 @@ local function press_block(reason)
     end
     G.down = true
     G.down_at = tick()
+    -- TAP-ONLY (pistol-style): key is released after a short 60ms pulse; the game's
+    -- StopBlocking defers the real guard release to the StartBlocking window edge, so
+    -- the 0.18s deflect window stays open without holding the defense stance.
+    G.tap_release_at = G.down_at + 0.06
     if not was_blocking then
-        -- StopBlocking defers the real release only until the StartBlocking window edge;
-        -- RetainGuard refreshes open a new server window but never move this edge.
         G.session_edge = G.down_at + DEFLECT_WINDOW - 0.002
-        G.refresh_at = G.session_edge - REBLOCK_GAP - 0.040
-        G.refresh_used = false
+        G.refresh_at = 1e9        -- tap-only: no rolling RetainGuard refresh / hold
+        G.refresh_used = true
     end
     G.press_unconfirmed_since = G.down_at
     G.last_press_reason = reason or ""
@@ -1807,6 +1811,7 @@ function force_release_block()
     G.reblock_release_at = 0
     G.reblock_press_at = 0
     G.hold_until = 0
+    G.tap_release_at = 0
     G.last_contact_at = 0
     G.session_edge = 0
     G.refresh_at = 0
@@ -1950,6 +1955,7 @@ do
                 G.refresh_used = false
                 G.press_unconfirmed_since = 0
                 G.tap_key = nil
+                G.tap_release_at = 0
                 gtrace(fmt("DEFLECT attacker=%s block_ready=+%.0fms", tostring(attacker_name), (G.deflect_block_ready - now) * 1000))
                 _gdbg(fmt("deflect %s (can block +%.0fms)", tostring(attacker_name), (G.deflect_block_ready - now) * 1000))
             end)
@@ -1981,26 +1987,12 @@ do
                         d.covered = true
                     end
                 end
-                -- Short hold after a resolved block: only keep guarding if another
-                -- non-contact demand (Naginata phase 2 / second attacker) is still live.
-                local keep_until = 0
-                for _, d in pairs(G.demands) do
-                    if not d.contact and d.win_end >= now - 0.02 then
-                        local ke = d.win_end + GUARD_TAIL
-                        if ke > keep_until then keep_until = ke end
-                    end
-                end
-                G.hold_until = math.max(now + 0.025, keep_until)
+                -- TAP-ONLY: resolved contact never extends the hold or schedules a reblock;
+                -- the key is already released by the tap timer and any further phase/attacker
+                -- gets its own fresh tap when due.
+                G.hold_until = now + 0.025
                 gtrace(fmt("BLOCKIMPACT attacker=%s release=+%.0fms block=+%.0fms",
                     tostring(attacker_name), (G.bi_release - now) * 1000, (G.bi_block_until - now) * 1000))
-                if C.auto_reblock and G.down and G.reblock_release_at == 0 and G.reblock_press_at == 0
-                    and keep_until > now + 0.10
-                    and G.session_edge >= now + REBLOCK_DELAY + REBLOCK_GAP + 0.012 then
-                    -- quick release -> press inside the server's retain window (RetainGuard).
-                    -- A stale guard (window already closed) must NOT be released here: that
-                    -- starts WHIFF end-lag and drops the guard. Keep holding instead.
-                    G.reblock_release_at = now + REBLOCK_DELAY
-                end
             end)
         end
         local rej = cr:FindFirstChild("DefenseRejected")
@@ -2065,15 +2057,12 @@ do
                     G.refresh_used = false
                     G.press_unconfirmed_since = 0
                     G.tap_key = nil
-                elseif G.down then
-                    local keep_until = 0
-                    for _, d in pairs(G.demands) do
-                        if not d.contact and d.win_end >= now - 0.02 then
-                            local ke = d.win_end + GUARD_TAIL
-                            if ke > keep_until then keep_until = ke end
-                        end
-                    end
-                    G.hold_until = math.max(now + 0.025, keep_until)
+                    G.tap_release_at = 0
+                else
+                    -- TAP-ONLY: shaft regular block resolves this phase; do not hold the
+                    -- guard through phase 2 - the blade phase gets its own fresh tap
+                    if G.down then _raw_release("secbox_block") end
+                    G.hold_until = now + 0.025
                 end
             end)
         end
@@ -2145,6 +2134,14 @@ function guard_tick(now)
         G.tap_key = nil
         G.cover_abort_at = 0
         return
+    end
+
+    -- TAP-ONLY pulse release: let go of the key ~60ms after pressing; the game's
+    -- StopBlocking defers the actual guard release to the 0.18s window edge, so the
+    -- deflect window completes without holding the defense stance
+    if G.down and (G.tap_release_at or 0) > 0 and now >= G.tap_release_at then
+        G.tap_release_at = 0
+        _raw_release("tap")
     end
 
     -- drop queued NPC demands as soon as their toggle is switched off
@@ -2360,7 +2357,7 @@ function guard_tick(now)
     -- window is still pending. If the window is already stale, releasing would start
     -- WHIFF end-lag and drop the guard; in that case keep holding the guard so the hit is
     -- at least regularly blocked.
-    if tap_due and blocking and now >= tap_due.press_at and now >= G.rejected_until
+    if tap_due and blocking and G.down and now >= tap_due.press_at and now >= G.rejected_until
         and G.reblock_release_at == 0 and G.reblock_press_at == 0 then
         local retain_ok = G.down and G.session_edge > 0
             and (now + REBLOCK_GAP + 0.014 <= G.session_edge)
@@ -7251,7 +7248,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.60 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.61 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8639,7 +8636,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.60 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.61 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9090,4 +9087,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.60 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.61 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
