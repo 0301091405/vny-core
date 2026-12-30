@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.41
-    v5.41: parry is reach-based - no body-facing veto, spinning / off-facing swings and tip-contact hits are guarded
+    VNY // REMNANT v5.42
+    v5.42: movement-aware exact-time parry - predicts contact inside hit window with closing speed / lunge, presses on time, no facing veto
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -140,7 +140,7 @@ local DETECT_FRESH   = 0.18  -- wider window to catch animation starts reliably
 -- lower = block closer to hit = MORE post-hit deflect margin
 -- plead 0.09 → block 90ms early → 90ms of deflect AFTER hit (centered in window)
 local PARRY_LEAD     = 0.06  -- 60ms pre-hit, 120ms deflect window left after hitStart
-local PARRY_LEAD_MAX = 0.22  -- hard cap (RTT-adaptive lead, rolling refresh covers the window)
+local PARRY_LEAD_MAX = 0.60  -- hard cap (RTT-adaptive lead: arrival ~PARRY_LEAD before predicted contact)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
 local GUARD_TAIL       = 0.12   -- keep guard held this long after the contact window closes
@@ -1013,16 +1013,9 @@ end
 -- uses max_dot (peak facing during wind-up) to handle spinners
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
-local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit, closing_speed, max_dot, is_dash, ranged, cur_dot, atk_name, phase)
-    -- ranged (pistol): projectile can reach from far; aim is handled by the pistol hooks.
-    -- Body facing is never a veto: players can shoot while strafing / looking elsewhere.
-    if ranged then
-        return dist <= 24
-    end
-
-    -- Attack-specific reach from WeaponData.ComboRange (+~1 stud for body/hitbox margin).
-    -- Body facing (HRP.LookVector) is NOT used: a spinning / looking-away swing still
-    -- connects with its weapon hitbox, so reach is the only physical gate for parry.
+local function should_parry_attack(dist, weapon, atk_name, phase, t_start, t_end, approach)
+    -- Attack-specific effective reach from WeaponData.ComboRange (+~1 stud for the
+    -- weapon tip / body hitbox margin). Body facing is never a veto here.
     local reach
     if weapon == "Katana" then
         if atk_name == "C4" or atk_name == "DF" then reach = 10.0      -- primary 9
@@ -1033,15 +1026,28 @@ local function should_parry_attack(my_pos, enemy_hrp, dist, weapon, time_to_hit,
             reach = 8.5                                               -- shaft secondary 7
         elseif atk_name == "DB" then reach = 15.0                     -- primary 14
         else reach = 13.0 end                                         -- primary 12
+    elseif weapon == "Pistol" then
+        reach = 24.0
     else
         reach = (WEAPON_RANGE[weapon] or 10) + 1.0
     end
 
-    -- predicted distance at hit time (closing speed + lunge); no facing term
-    local close = (closing_speed > 0) and math.min(closing_speed * time_to_hit, 8) or 0
-    local lunge = is_dash and 3 or 0.5
-    local predicted = dist - close - lunge
-    return predicted <= reach
+    -- Movement-aware contact prediction. Contact can only land inside the active
+    -- hitbox window [t_start, t_end] (seconds from now). approach is the current
+    -- relative closing speed toward us (held W / lunge), clamped to plausible values.
+    local close = approach or 0
+    if close < 0 then close = 0 elseif close > 36 then close = 36 end
+    local d_start = dist - close * t_start
+    if d_start <= reach then
+        return true, t_start
+    end
+    if close > 0.5 and t_end and t_end > t_start then
+        local t_cross = (dist - reach) / close
+        if t_cross >= t_start and t_cross <= t_end then
+            return true, t_cross
+        end
+    end
+    return false, nil
 end
 
 -- approach velocity: track if enemy is closing on us
@@ -4431,7 +4437,7 @@ local function combat_tick()
                                 local ndot = facing_dot(er, mp)
                                 ninf.max_dot = math.max(ninf.max_dot or -1, ndot)
                                 local hit_tp = ZOMBIE_KNOWN_HIT_TP[id] or _npc_hit_tp[ninf.anim_key] or _npc_marker_tp[ninf.anim_key]
-                                local lead_real = math.min(PARRY_LEAD + (S._ping_s or 0) + approach_boost, PARRY_LEAD_MAX)
+                                local lead_real = math.min(PARRY_LEAD + (S._ping_s or 0), PARRY_LEAD_MAX)
                                 if hit_tp then
                                     -- learned timing (hitStart marker / confirmed hit): one precise block before impact
                                     local ntrig = math.max(0.02, hit_tp - lead_real * nspd)
@@ -4528,47 +4534,79 @@ local function combat_tick()
                 target_hit = target_hit + travel * spd  -- scale to anim time
             end
 
-            local time_to_hit_gate = math.max(0, (target_hit - tp) / spd)
-            local is_dash = (atk.name == "DF" or atk.name == "DB")
+            -- phase hit window in real seconds from now (animation clip -> real time)
+            local phase_hit_start, phase_hit_end
+            if phase == 1 and atk.hit2 then
+                phase_hit_start = atk.hit
+                phase_hit_end = atk.hend or (atk.hit + 0.17)
+            elseif phase == 2 and atk.hit2 then
+                phase_hit_start = atk.hit2
+                phase_hit_end = atk.hit2end or (atk.hit2 + 0.25)
+            else
+                phase_hit_start = atk.hit
+                phase_hit_end = atk.hitend or (atk.hit + 0.20)
+            end
+            local t_win_start = math.max(0, (phase_hit_start - tp) / spd)
+            local t_win_end = math.max(t_win_start, (phase_hit_end - tp) / spd)
+            if atk.ranged then
+                -- target_hit already includes projectile travel, scaled to clip time
+                t_win_start = math.max(0, (target_hit - tp) / spd)
+                t_win_end = t_win_start + 0.10
+                phase_hit_end = target_hit + 0.10 * spd
+            end
 
-            -- v6: predictive threat gate (will this phase reach us?)
-            local cur_dot = facing_dot(er, mp)
-            local gate_ok = should_parry_attack(mp, er, ent_dist, atk.weapon, time_to_hit_gate, closing_speed, info.max_dot, is_dash, atk.ranged, cur_dot, atk.name, phase)
+            -- real relative closing speed toward us: measured distance delta plus
+            -- attacker/our root velocity projection (catches held W and lunge early)
+            local approach = closing_speed or 0
+            pcall(function()
+                local ep = er.Position
+                local dx, dz = mp.X - ep.X, mp.Z - ep.Z
+                local dl = math.sqrt(dx * dx + dz * dz)
+                if dl > 0.05 then
+                    local ev = er.AssemblyLinearVelocity
+                    local mv = mr and mr.AssemblyLinearVelocity or nil
+                    if typeof(ev) == "Vector3" then
+                        local vx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
+                        local vz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
+                        local rel = (vx * dx + vz * dz) / dl
+                        if rel > approach then approach = rel end
+                    end
+                end
+            end)
+            if approach < 0 then approach = 0 elseif approach > 36 then approach = 36 end
+
+            -- movement-aware threat gate: returns whether the phase can physically
+            -- reach us inside its active window and the predicted contact time
+            local gate_ok, t_contact
+            if atk.ranged then
+                if ent_dist <= 24 then
+                    gate_ok = true
+                    t_contact = t_win_start
+                else
+                    gate_ok = false
+                end
+            else
+                gate_ok, t_contact = should_parry_attack(ent_dist, atk.weapon, atk.name, phase,
+                    t_win_start, t_win_end, approach)
+            end
+            if not t_contact then t_contact = t_win_start end
+
             local parry_ok = C.parry_on and not S.pvp_safe and _entity_parry_ok
-            if parry_ok and gate_ok and time_to_hit_gate <= 0.85 then
+
+            -- keep an already-held guard up through the entire active window: releasing
+            -- a held guard starts WHIFF end-lag, so never let hold_until expire while an
+            -- attack that can reach us is still on its way
+            if parry_ok and gate_ok and t_contact <= 0.85 then
                 S._guard_attack_active = now
-                -- keep an already-held guard up through this incoming hit: releasing a
-                -- held guard starts WHIFF end-lag, so never let hold_until expire while an
-                -- aimed attack (e.g. follow-up after a feint) is still on its way
                 if G.down or G.blocking then
-                    local hold_need = now + time_to_hit_gate + GUARD_TAIL
+                    local hold_need = now + t_win_end + GUARD_TAIL
                     if hold_need > G.hold_until then G.hold_until = hold_need end
                 end
-                -- reactive auto-unsheathe: only because an attack is actually aimed at us
+                -- reactive auto-unsheathe: only because an attack can actually reach us
                 if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
             end
 
-            -- registration trigger: small extra lead for fast-closing attackers
-            local ping_s = S._ping_s or 0
-            local trap_boost = 0
-            if closing_speed > 10 then trap_boost = 0.025
-            elseif closing_speed > 5 then trap_boost = 0.012 end
-            local lead_real = math.min(PARRY_LEAD + ping_s + trap_boost, PARRY_LEAD_MAX)
-            -- v7322: normal feint stays legal until FEINT_COMMIT_LEAD (0.18s) before hitStart.
-            -- If our RTT lead lands only slightly past that cutoff, press just after the
-            -- cutoff instead (still arrives before the hit as long as lead >= ping).
-            local fcl = S.feint_commit_lead or 0.18
-            local feint_safe_lead = fcl - 0.015
-            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
-                and ping_s <= feint_safe_lead - 0.02 then
-                lead_real = feint_safe_lead
-            end
-            local lead_anim = ((C.parry_on and lead_real) or DODGE_LEAD) * spd
-            local trigger = target_hit - lead_anim
-            if trigger < 0.02 then trigger = 0.02 end
-            if tp < trigger then continue end
-
-            -- feint check (pre-scanned above, O(1) lookup)
+            -- feint check (inner fallback; pre-scan usually handles it)
             if _has_feint then
                 info.reacted = true
                 S.feints += 1
@@ -4591,7 +4629,8 @@ local function combat_tick()
             end
 
             if not gate_ok then
-                if tp > target_hit + 0.08 then
+                -- out of reach for now: wait; only retire the phase once its window ends
+                if tp > phase_hit_end + 0.03 then
                     if phase == 1 and atk.hit2 then info.phase = 2 else info.reacted = true end
                 end
                 continue
@@ -4599,11 +4638,26 @@ local function combat_tick()
 
             -- face focus: defer the actual CFrame snap to the most imminent attacker
             if parry_ok and C.face_enemy then
-                local snap_now = C.instant_face or (time_to_hit_gate <= FACE_SNAP_WINDOW)
-                if not S._face_focus or time_to_hit_gate < S._face_focus.t then
-                    S._face_focus = { er = er, t = time_to_hit_gate, snap = snap_now }
+                local snap_now = C.instant_face or (t_contact <= FACE_SNAP_WINDOW)
+                if not S._face_focus or t_contact < S._face_focus.t then
+                    S._face_focus = { er = er, t = t_contact, snap = snap_now }
                 end
             end
+
+            -- exact press timing:
+            --   server BlockRequest arrival should land ~PARRY_LEAD before predicted
+            --   contact; Data Ping is RTT, so press local = contact_local - RTT - PARRY_LEAD.
+            local ping_s = S._ping_s or 0
+            local lead_real = math.min(PARRY_LEAD + ping_s, PARRY_LEAD_MAX)
+            local fcl = S.feint_commit_lead or 0.18
+            local feint_safe_lead = fcl - 0.015
+            if lead_real > feint_safe_lead and lead_real <= fcl + 0.045
+                and ping_s <= feint_safe_lead - 0.02 then
+                lead_real = feint_safe_lead
+            end
+            local action_lead = (parry_ok and lead_real) or DODGE_LEAD
+            local time_to_action = t_contact - action_lead
+            if time_to_action > 0.02 then continue end
 
             -- guard-dodge: auto-dodge when exhaustion is critical (bypass parry)
             -- requires the parent auto-dodge toggle as well
@@ -4619,24 +4673,12 @@ local function combat_tick()
             end
 
             if parry_ok then
-                -- v7301 guard engine: register this phase's contact window
-                local win_anim_end
-                if phase == 1 and atk.hit2 then
-                    win_anim_end = atk.hend or (atk.hit + 0.17)
-                elseif phase == 2 then
-                    win_anim_end = atk.hit2end or ((atk.hit2 or atk.hit) + 0.25)
-                else
-                    win_anim_end = atk.hitend or (target_hit + 0.20)
-                end
-                if atk.ranged then win_anim_end = target_hit + 0.10 * spd end
-                local win_start_real = now + math.max(0, (target_hit - tp) / spd)
-                local win_end_real = now + math.max(0, (win_anim_end - tp) / spd)
+                -- register this phase's contact window centered on predicted contact
+                local win_start_real = now + t_contact
+                local win_end_real = now + math.max(t_contact, t_win_end)
                 local phase_key = key .. "|" .. tostring(info.start) .. "|p" .. tostring(phase)
                 local atk_key = key .. "|" .. tostring(info.start)
-                local shaft_phase = (phase == 1 and atk.hit2 ~= nil and atk.weapon == "Naginata")
-                -- Naginata shaft phase CAN be perfect-parried (verified live: DeflectSuccess
-                -- fired on Naginata.DF p1). It needs a real fresh deflect window, centered
-                -- over the shaft contact window, plus the early refresh tap for late contact.
+                -- Naginata shaft phase also deflects; blade phase is force-fresh
                 guard_demand(phase_key, win_start_real - lead_real, win_start_real, win_end_real,
                     fmt("%s.%s.p%d", atk.weapon, atk.name, phase),
                     { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
@@ -4645,8 +4687,8 @@ local function combat_tick()
                 S.last_p = now
                 S.parries += 1
                 if C.auto_unsheathe and sheathed_this_frame then press_unsheathe() end
-                dbg(fmt("GUARD REQ #%d %s.%s p%d @%.0fms d=%.0f dot=%.2f win=[%.0f..%.0f]ms",
-                    S.parries, atk.weapon, atk.name, phase, tp * 1000, ent_dist, info.max_dot or 0,
+                dbg(fmt("GUARD REQ #%d %s.%s p%d @%.0fms d=%.0f c=%.1f win=[%.0f..%.0f]ms",
+                    S.parries, atk.weapon, atk.name, phase, tp * 1000, ent_dist, approach,
                     (win_start_real - now) * 1000, (win_end_real - now) * 1000))
                 if phase == 1 and atk.hit2 then
                     -- pre-register phase 2 so release logic never drops the guard in the gap
@@ -4669,7 +4711,7 @@ local function combat_tick()
                 S.dodges += 1
                 press_dodge()
                 dbg(fmt("DODGE #%d %s.%s @%.0fms", S.dodges, atk.weapon, atk.name, tp * 1000))
-            elseif tp > target_hit + 0.12 then
+            elseif tp > phase_hit_end + 0.05 then
                 -- hit window passed
                 if phase == 1 and atk.hit2 then
                     info.phase = 2
@@ -4677,7 +4719,6 @@ local function combat_tick()
                     info.reacted = true
                 end
             end
-
             -- combo predictor: track enemy combo state after reaction
             if info.reacted and C.combo_predict then
                 local ename = ent.char.Name
@@ -6492,7 +6533,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.41 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.42 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7876,7 +7917,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.41 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.42 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8317,4 +8358,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.41 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.42 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
