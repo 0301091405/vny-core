@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.48
-    v5.48: dump-exact attack data - exact hit window ends, Reach-blade/shaft contact reach, lunge 20->5 decay model for remaining closing; pistol range 16; no far false parries
+    VNY // REMNANT v5.49
+    v5.49: Naginata stability - shaft perfect parry releases guard and blade presses fresh, dump-based phase1->2 skip, long hit-window press centering
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1077,7 +1077,16 @@ local function should_parry_attack(dist, reach, t_start, t_end, approach, close_
     local cap = close_cap or 0
     if cap < 0 then cap = 0 end
     if dist - math.min(close * t_start, cap) <= reach then
-        return true, t_start
+        -- In reach when the hit window opens: contact may land anywhere inside the
+        -- active sweep window. The press+refresh coverage spans [-lead, +0.316-lead]
+        -- around the predicted contact, so centre long windows by shifting the
+        -- prediction later (max 0.04s keeps a >=30ms early margin).
+        local wlen = (t_end or t_start) - t_start
+        local shift = 0
+        if wlen > 0.176 then
+            shift = math.min(0.04, 0.5 * wlen - 0.088)
+        end
+        return true, t_start + shift
     end
     if close > 0.5 and t_end and t_end > t_start and cap > 0 then
         if dist - math.min(close * t_end, cap) <= reach then
@@ -1747,19 +1756,37 @@ do
                 local now = tick()
                 G.last_combat_at = now
                 G.last_contact_at = now
-                gtrace(fmt("SECBOX attacker=%s amount=%s effect=%s",
-                    tostring(attacker_name), tostring(amount), tostring(effect)))
-                -- shaft hit resolved (perfect parry or blocked exhaustion hit): mark the
-                -- shaft phase as contacted so it is never re-pressed. Phase 2 (blade) stays
-                -- force_fresh and still gets its own fresh deflect window.
+                -- CombatClient: kind ~= "exhaustion" plays the deflected animation (shaft
+                -- perfect parry); kind == "exhaustion" is a regular blocked shaft hit.
+                local shaft_deflect = (effect ~= "exhaustion")
+                gtrace(fmt("SECBOX attacker=%s amount=%s effect=%s%s",
+                    tostring(attacker_name), tostring(amount), tostring(effect),
+                    shaft_deflect and " [DEFLECT]" or " [BLOCK]"))
                 for _, d in pairs(G.demands) do
                     if d.win_start <= now + 0.03 and d.win_end >= now - 0.35 then
                         d.covered = true
                         d.contact = true
                         d.consumed_at = now
+                    elseif shaft_deflect and d.win_end >= now - 0.02 and d.win_start > now + 0.03 then
+                        d.covered = false   -- phase 2 (blade) will get its own fresh press
                     end
                 end
-                if G.down then
+                if shaft_deflect then
+                    -- perfect shaft parry consumes the guard: release the key immediately
+                    -- (costs nothing after a deflect) so the blade phase presses fresh
+                    G.deflect_at = now
+                    G.deflect_block_ready = now + DEFLECT_ENDLAG_FALLBACK
+                    S._last_deflect_phase = 1
+                    S._last_deflect_phase_at = now
+                    if G.down then _raw_release("secbox_deflect") end
+                    G.reblock_release_at = 0
+                    G.reblock_press_at = 0
+                    G.session_edge = 0
+                    G.refresh_at = 0
+                    G.refresh_used = false
+                    G.press_unconfirmed_since = 0
+                    G.tap_key = nil
+                elseif G.down then
                     local keep_until = 0
                     for _, d in pairs(G.demands) do
                         if not d.contact and d.win_end >= now - 0.02 then
@@ -4605,13 +4632,16 @@ local function combat_tick()
             -- determine which hit phase we're targeting
             local phase = info.phase or 1
 
-            -- phase-aware distance: secbox (phase 1) only reaches 7+2 studs
-            -- lunge-aware: predict where enemy will be when secbox activates
+            -- phase-aware reach: shaft phase (reach = dump shaft reach) can only connect
+            -- if distance <= reach + remaining lunge (dump lunge law, lunge_d = final hitEnd)
             if phase == 1 and atk.hit2 then
-                local time_to_sec = math.max(0, (atk.hit - tp) / spd)
-                local lunge_close = closing_speed > 0 and (closing_speed * time_to_sec) or 0
-                local predicted_dist = ent_dist - lunge_close
-                if predicted_dist > SECBOX_RANGE + 2 then
+                local lunge_d0 = atk.hit2end or atk.hitend or 0
+                local lunge_cap0 = 0
+                if lunge_d0 > 0 then
+                    lunge_cap0 = lunge_travel(lunge_d0, lunge_d0) - lunge_travel(tp, lunge_d0)
+                    if lunge_cap0 < 0 then lunge_cap0 = 0 end
+                end
+                if ent_dist > (atk.reach or SECBOX_RANGE) + lunge_cap0 then
                     info.phase = 2
                     phase = 2
                 end
@@ -4772,9 +4802,12 @@ local function combat_tick()
             end
 
             if not gate_ok then
-                -- out of reach for now: wait; only retire the phase once its window ends
-                if tp > phase_hit_end + 0.03 then
-                    if phase == 1 and atk.hit2 then info.phase = 2 else info.reacted = true end
+                -- out of reach: for a two-phase Naginata advance to the blade once the
+                -- shaft press opportunity is gone so phase 2 still registers in time
+                if phase == 1 and atk.hit2 then
+                    if tp > atk.hit - lead_real * spd then info.phase = 2 end
+                elseif tp > phase_hit_end + 0.03 then
+                    info.reacted = true
                 end
                 continue
             end
@@ -6678,7 +6711,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.48 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.49 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8066,7 +8099,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.48 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.49 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8510,4 +8543,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.48 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.49 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
