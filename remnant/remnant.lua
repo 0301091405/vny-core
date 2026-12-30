@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.58
-    v5.58: lunge closing capped at LUNGE_STOP_DISTANCE 4.4 (no over-predicted close-range contacts/empty held guards); v5.57 deflect failsafe + v5.56 native input
+    VNY // REMNANT v5.59
+    v5.59: dead/despawned attacker demands are pruned immediately and the guard hold is cut (no lingering defense after parry + counter kill)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -2156,6 +2156,35 @@ function guard_tick(now)
         end
     end
     if _npc_pruned and next(G.demands) == nil and not G.down and not G.blocking then G.hold_until = 0 end
+
+    -- drop demands whose attacker died or despawned (e.g. parried then killed by counter):
+    -- if no live non-contact demand remains, cut the current hold to ~20ms so the guard
+    -- releases right after the kill instead of waiting out the dead attacker's window
+    local _dead_pruned = false
+    for k, d in pairs(G.demands) do
+        if d.char then
+            local ch = d.char
+            if not ch.Parent then
+                G.demands[k] = nil
+                _dead_pruned = true
+            else
+                local okh, hum = pcall(function() return ch:FindFirstChildOfClass("Humanoid") end)
+                if okh and hum and (tonumber(hum.Health) or 1) <= 0 then
+                    G.demands[k] = nil
+                    _dead_pruned = true
+                end
+            end
+        end
+    end
+    if _dead_pruned then
+        local any_live = false
+        for _, d in pairs(G.demands) do
+            if not d.contact and d.win_end >= now - 0.02 then any_live = true; break end
+        end
+        if not any_live and (G.down or G.blocking) then
+            if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
+        end
+    end
 
     -- drop future demands whose attack animation already stopped
     -- (feint in the Naginata gap, interrupted swing, stunned/dead attacker)
@@ -7200,7 +7229,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.58 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.59 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8588,7 +8617,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.58 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.59 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9039,4 +9068,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.58 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.59 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
