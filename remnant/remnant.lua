@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.47
-    v5.47: no M1-spam infinite hold (guard releases after each resolved contact), reach = ComboRange+0.5, bounded closing-travel prediction (no far swing parry)
+    VNY // REMNANT v5.48
+    v5.48: dump-exact attack data - exact hit window ends, Reach-blade/shaft contact reach, lunge 20->5 decay model for remaining closing; pistol range 16; no far false parries
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -454,6 +454,37 @@ do
     for id, win in pairs(ext) do
         local a = ATTACKS[id]
         if a then a.hitend = win[1]; a.hit2end = win[2] end
+    end
+end
+
+-- v7322 dump metadata (WeaponData.Reach.Moves + AttackRules.LungeSpeed/CONFIG):
+--   hitEnd / hit2End = exact last sample time of the blade/shaft hit window
+--   reach / reach2   = max blade|shaft endpoint norm + body margin H, where
+--                      H = Reach.Moves[key].Standing - max_s(lunge(s, hitEnd) + blade_norm(s))
+--                      lunge(s, D) = integral of 5 + 15*exp(-2.5*u/D) du (ATTACK_LUNGE_MAX/MIN/DECAY)
+do
+    local meta = {
+        ["97838375577779"] = { 0.7333, nil,    8.654,  nil },    -- Katana.C1
+        ["112849345610605"] = { 0.8333, nil,    7.877,  nil },    -- Katana.C2
+        ["110118565334183"] = { 0.6833, nil,    8.370,  nil },    -- Katana.C3
+        ["73157373022947"] = { 0.5667, nil,    9.417,  nil },    -- Katana.C4
+        ["90677144009172"] = { 0.6667, nil,    8.095,  nil },    -- Katana.DF
+        ["118922256219489"] = { 0.6500, nil,    10.703, nil },    -- Katana.DB
+        ["111079647061043"] = { 0.8000, nil,    10.640, nil },    -- Naginata.C1
+        ["140214388536474"] = { 0.7000, 1.1667, 6.407,  8.874 },  -- Naginata.C2 shaft->blade
+        ["84150705528312"] = { 0.7833, nil,    11.135, nil },    -- Naginata.C3
+        ["134490218673713"] = { 0.7000, 1.2500, 6.931,  10.543 }, -- Naginata.C4 shaft->blade
+        ["93140146184990"] = { 0.6830, 1.1000, 7.080,  9.697 },   -- Naginata.DF shaft->blade
+        ["73607084782296"] = { 0.7000, nil,    12.708, nil },    -- Naginata.DB
+    }
+    for id, m in pairs(meta) do
+        local a = ATTACKS["rbxassetid://" .. id]
+        if a then
+            a.hitend = m[1]
+            a.hit2end = m[2]
+            a.reach = m[3]
+            a.reach2 = m[4]
+        end
     end
 end
 
@@ -1028,38 +1059,28 @@ end
 -- uses max_dot (peak facing during wind-up) to handle spinners
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
-local function should_parry_attack(dist, weapon, atk_name, phase, t_start, t_end, approach)
-    -- Attack-specific effective reach = the game's own ComboRange (+0.5 stud tip
-    -- margin, NOT +1). Anything beyond this cannot be touched by the swing.
-    local reach
-    if weapon == "Katana" then
-        if atk_name == "C4" or atk_name == "DF" then reach = 9.5       -- primary 9
-        elseif atk_name == "DB" then reach = 11.5                      -- primary 11
-        else reach = 8.5 end                                           -- primary 8
-    elseif weapon == "Naginata" then
-        if phase == 1 and (atk_name == "C2" or atk_name == "C4" or atk_name == "DF") then
-            reach = 7.5                                                -- shaft secondary 7
-        elseif atk_name == "DB" then reach = 14.5                      -- primary 14
-        else reach = 12.5 end                                          -- primary 12
-    elseif weapon == "Pistol" then
-        reach = 20.0
-    else
-        reach = (WEAPON_RANGE[weapon] or 10) + 0.5
+local function lunge_travel(t, d)
+    -- v7322 AttackRules.LungeSpeed integral: 5 + 15*exp(-2.5*u/d) studs/s (ATTACK_LUNGE_*)
+    if t <= 0 then return 0 end
+    if type(d) ~= "number" or d <= 0.01 then return 5 * t end
+    if t <= d then
+        return 5 * t + 6 * d * (1 - math.exp(-2.5 * t / d))
     end
+    return 5 * d + 6 * d * (1 - math.exp(-2.5)) + (5 + 15 * math.exp(-2.5)) * (t - d)
+end
 
-    -- Movement-aware contact prediction. A target closing at `approach` (held W /
-    -- lunge) can enter reach during the active window, BUT attack lunge speed decays
-    -- (20 -> 5 studs/s) so total closing travel over the windup is bounded (~7 studs).
-    -- Credit at most CLOSE_CAP of travel; linear extrapolation over the whole window
-    -- made far swings raise the guard for nothing.
+local function should_parry_attack(dist, reach, t_start, t_end, approach, close_cap)
+    -- reach = dump-derived static contact reach (blade/shaft endpoint norm + body margin)
+    -- close_cap = remaining lunge travel from the current clip time to hitEnd (lunge_travel)
     local close = approach or 0
     if close < 0 then close = 0 elseif close > 24 then close = 24 end
-    local CLOSE_CAP = 7.5
-    if dist - math.min(close * t_start, CLOSE_CAP) <= reach then
+    local cap = close_cap or 0
+    if cap < 0 then cap = 0 end
+    if dist - math.min(close * t_start, cap) <= reach then
         return true, t_start
     end
-    if close > 0.5 and t_end and t_end > t_start then
-        if dist - math.min(close * t_end, CLOSE_CAP) <= reach then
+    if close > 0.5 and t_end and t_end > t_start and cap > 0 then
+        if dist - math.min(close * t_end, cap) <= reach then
             local need = dist - reach
             if need < 0 then need = 0 end
             local t_cross = need / close
@@ -4650,15 +4671,26 @@ local function combat_tick()
             -- reach us inside its active window and the predicted contact time
             local gate_ok, t_contact
             if atk.ranged then
-                if ent_dist <= 20 then
+                -- Pistol Shots Range = 16 (RangedData), ProjectileSpeed = 120
+                if ent_dist <= 16 then
                     gate_ok = true
                     t_contact = t_win_start
                 else
                     gate_ok = false
                 end
             else
-                gate_ok, t_contact = should_parry_attack(ent_dist, atk.weapon, atk.name, phase,
-                    t_win_start, t_win_end, approach)
+                local phase_reach = (phase == 2 and atk.reach2) or atk.reach
+                if not phase_reach then
+                    phase_reach = (WEAPON_RANGE[atk.weapon] or 10)
+                end
+                local lunge_d = atk.hit2end or atk.hitend or 0
+                local lunge_cap = 0
+                if lunge_d > 0 then
+                    lunge_cap = lunge_travel(lunge_d, lunge_d) - lunge_travel(tp, lunge_d)
+                    if lunge_cap < 0 then lunge_cap = 0 end
+                end
+                gate_ok, t_contact = should_parry_attack(ent_dist, phase_reach,
+                    t_win_start, t_win_end, approach, lunge_cap)
             end
             if not t_contact then t_contact = t_win_start end
 
@@ -6646,7 +6678,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.47 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.48 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8034,7 +8066,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.47 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.48 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8478,4 +8510,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.47 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.48 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
