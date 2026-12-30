@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.74
-    v5.74: every feature module rewritten from scratch (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
+    VNY // REMNANT v5.75
+    v5.75: v5.74 full rewrite + fix stray heartbeat call that errored every Heartbeat (dead parry + fps drop) (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -2711,10 +2711,10 @@ pcall(function()
         party_cache = {}
     end
     if party_updated and party_updated:IsA("RemoteEvent") then
-        party_updated.OnClientEvent:Connect(apply_snapshot)
+        S.conns.party_updated = party_updated.OnClientEvent:Connect(apply_snapshot)
     end
     if party_disbanded and party_disbanded:IsA("RemoteEvent") then
-        party_disbanded.OnClientEvent:Connect(function() apply_snapshot(nil) end)
+        S.conns.party_disbanded = party_disbanded.OnClientEvent:Connect(function() apply_snapshot(nil) end)
     end
     if party_sync and party_sync:IsA("RemoteFunction") then
         local function pull()
@@ -4391,7 +4391,6 @@ local function combat_tick()
     end
     refresh_combat()
     detect_arena_gui()
-    heartbeat_block_tick(now)
 
     local parry_ok = C.parry_on and not S.pvp_safe
     if not parry_ok and not C.dodge_on then return end
@@ -6812,7 +6811,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.74 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.75 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8109,7 +8108,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.74 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.75 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8358,7 +8357,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.74 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.75 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -8531,4 +8530,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.74 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.75 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
