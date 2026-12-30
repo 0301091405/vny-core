@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.61
-    v5.61: TAP-ONLY parry - 60ms key pulse, game deferred release keeps the 0.18s deflect window; no held guard, no rolling refresh, no block hold through follow-up phases
+    VNY // REMNANT v5.63
+    v5.63: Naginata sweep prediction - attacker yaw rate + lateral drift extrapolated into the blade/shaft sweep (spin no longer falls back to early radial contact); phase 2 live contact timing; shaft pad 0.10
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1200,12 +1200,21 @@ end
 
 local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pad_extra, max_close)
     -- Exact segment vs body AABB test: blade/shaft centerline endpoints from Reach
-    -- samples are moved to world space (attacker root + lunge forward shift), then into
-    -- our root local space; ctx box already includes the blade cross-section padding.
+    -- samples are moved to world space (attacker root + lunge forward shift), rotated
+    -- around the attacker by the measured yaw rate (ctx.om rad/s) for the future sample
+    -- time, drifted by lateral relative velocity (ctx.latx/latz), then tested into our
+    -- root-local body box. Naginata's long pole amplifies root yaw drift by several
+    -- studs per 100ms, so a static-yaw sweep misses late contacts and an early yaw flick
+    -- over-predicts; extrapolating the yaw rate fixes both directions.
     if not curve or #curve == 0 or not ctx then return nil end
     if not spd or spd <= 0.05 then spd = 1 end
     local close = approach or 0
     if close < 0 then close = 0 elseif close > 24 then close = 24 end
+    local om = ctx.om or 0
+    if om > 12 then om = 12 elseif om < -12 then om = -12 end
+    local latx, latz = ctx.latx or 0, ctx.latz or 0
+    local latm = math.sqrt(latx * latx + latz * latz)
+    if latm > 16 then latx = latx * 16 / latm; latz = latz * 16 / latm end
     local d0 = 0
     local tpc = tp
     if lunge_d and lunge_d > 0 then
@@ -1228,7 +1237,7 @@ local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pa
         local s = sm[1]
         if s >= tp - 0.02 then
             local dt = (s - tp) / spd
-            if dt < 0 then dt = 0 end
+            if dt < 0 then dt = 0 elseif dt > 0.6 then dt = 0.6 end
             local closing = 0
             if close > 0 then
                 closing = close * dt
@@ -1251,6 +1260,24 @@ local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d, pa
             local w2x = ax + arx * x2 + aux * y2 + alx * (fld - z2)
             local w2y = ay + ary * x2 + auy * y2 + aly * (fld - z2)
             local w2z = az + arz * x2 + auz * y2 + alz * (fld - z2)
+            -- yaw extrapolation around world up through the attacker root
+            local th = om * dt
+            if th ~= 0 then
+                local ct, st = math.cos(th), math.sin(th)
+                local d1x, d1z = w1x - ax, w1z - az
+                w1x = ax + d1x * ct + d1z * st
+                w1z = az - d1x * st + d1z * ct
+                local d2x, d2z = w2x - ax, w2z - az
+                w2x = ax + d2x * ct + d2z * st
+                w2z = az - d2x * st + d2z * ct
+            end
+            -- lateral relative drift (strafing attacker / moving defender)
+            if latx ~= 0 or latz ~= 0 then
+                w1x = w1x + latx * dt
+                w1z = w1z + latz * dt
+                w2x = w2x + latx * dt
+                w2z = w2z + latz * dt
+            end
             -- into our root local space (x=R, y=U, z=-L)
             local dx1, dy1, dz1 = w1x - qx, w1y - qy, w1z - qz
             local ax1 = dx1 * qrx + dy1 * qry + dz1 * qrz
@@ -5158,23 +5185,46 @@ local function combat_tick()
                 end
                 local use_seg = false
                 local actx = nil
+                local om_yaw, lat_x, lat_z = 0, 0, 0
                 if atk.seg and er and er.CFrame then
-                    local spin = false
                     pcall(function()
                         if not S._look_prev then S._look_prev = {} end
                         local lp = S._look_prev[ent.char]
                         local lv = er.CFrame.LookVector
+                        local om_s = 0
                         if lp then
                             local dtl = now - lp.t
-                            if dtl > 0.001 and dtl < 0.25 then
-                                local d = lp.x * lv.X + lp.y * lv.Y + lp.z * lv.Z
-                                if d > 1 then d = 1 elseif d < -1 then d = -1 end
-                                if math.deg(math.acos(d)) / dtl > 150 then spin = true end
+                            if dtl > 0.004 and dtl < 0.12 then
+                                -- signed yaw rate around world up (rad/s), smoothed
+                                local cross_y = lp.z * lv.X - lp.x * lv.Z
+                                local dot_y = lp.x * lv.X + lp.z * lv.Z
+                                local raw = math.atan2(cross_y, dot_y) / dtl
+                                if raw > 12 then raw = 12 elseif raw < -12 then raw = -12 end
+                                om_s = lp.om and (lp.om * 0.55 + raw * 0.45) or raw
                             end
                         end
-                        S._look_prev[ent.char] = { x = lv.X, y = lv.Y, z = lv.Z, t = now }
+                        om_yaw = om_s or 0
+                        S._look_prev[ent.char] = { x = lv.X, y = lv.Y, z = lv.Z, t = now, om = om_s }
                     end)
-                    if not spin and S._body_bb and S._body_root then
+                    pcall(function()
+                        local ev = er.AssemblyLinearVelocity
+                        local mv = mr and mr.AssemblyLinearVelocity or nil
+                        if typeof(ev) == "Vector3" then
+                            local rx = ev.X - (typeof(mv) == "Vector3" and mv.X or 0)
+                            local rz = ev.Z - (typeof(mv) == "Vector3" and mv.Z or 0)
+                            local lv2 = er.CFrame.LookVector
+                            local fl = math.sqrt(lv2.X * lv2.X + lv2.Z * lv2.Z)
+                            if fl > 0.01 then
+                                local fx, fz = lv2.X / fl, lv2.Z / fl
+                                local fwd = rx * fx + rz * fz
+                                lat_x = rx - fx * fwd
+                                lat_z = rz - fz * fwd
+                                local lm = math.sqrt(lat_x * lat_x + lat_z * lat_z)
+                                if lm > 16 then lat_x = lat_x * 16 / lm; lat_z = lat_z * 16 / lm end
+                            end
+                        end
+                    end)
+                    if S._body_bb and S._body_root then
                         pcall(function()
                             local acf = er.CFrame
                             local aR, aU, aL = acf.RightVector, acf.UpVector, acf.LookVector
@@ -5193,6 +5243,7 @@ local function combat_tick()
                                 minx = bb.minx, maxx = bb.maxx,
                                 miny = bb.miny, maxy = bb.maxy,
                                 minz = bb.minz, maxz = bb.maxz,
+                                om = om_yaw, latx = lat_x, latz = lat_z,
                             }
                             use_seg = true
                         end)
@@ -5204,8 +5255,10 @@ local function combat_tick()
                     -- Naginata shaft (non-lethal phase 1) sweeps a 5.75-stud pole very fast
                     -- with root rotation; give it a little extra body margin so the long
                     -- sweep is not missed between samples
-                    local seg_pad = 0
-                    if phase == 1 and atk.hit2 then seg_pad = 0.18 end
+                    local seg_pad = 0.04
+                    -- Naginata shaft: slightly wider body margin for the fast 5.75-stud pole
+                    -- sweep; yaw-rate extrapolation now handles the turning attacker
+                    if phase == 1 and atk.hit2 then seg_pad = 0.10 end
                     t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d, seg_pad, max_close)
                     curve_used = (t_contact ~= nil)
                     if t_contact then
@@ -5405,15 +5458,10 @@ local function combat_tick()
                     S.parries, atk.weapon, atk.name, phase, tp * 1000, ent_dist, approach,
                     (win_start_real - now) * 1000, (win_end_real - now) * 1000))
                 if phase == 1 and atk.hit2 then
-                    -- pre-register phase 2 so release logic never drops the guard in the gap
-                    local w2_start = now + math.max(0, (atk.hit2 - tp) / spd)
-                    local w2_end_anim = atk.hit2end or (atk.hit2 + 0.25)
-                    local w2_end = now + math.max(0, (w2_end_anim - tp) / spd)
-                    guard_demand(key .. "|" .. tostring(info.start) .. "|p2",
-                        w2_start - lead_real, w2_start, w2_end,
-                        fmt("%s.%s.p2", atk.weapon, atk.name),
-                        { char = ent.char, peak_dot = info.max_dot, attack_key = atk_key,
-                          weapon = atk.weapon, anim_id = id, force_fresh = true })
+                    -- Tap-only: do NOT pre-register phase 2 with a fixed hit2-start press time.
+                    -- The blade sweep can touch late in its active window (e.g. Naginata DF
+                    -- touches near hit2End); the main loop computes phase 2 contact from the
+                    -- blade segment/body box every frame and taps exactly then.
                     info.phase = 2
                 else
                     info.reacted = true
@@ -7248,7 +7296,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.61 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.63 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8636,7 +8684,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.61 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.63 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9087,4 +9135,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.61 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.63 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
