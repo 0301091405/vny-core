@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.73
-    v5.73: auto-parry guard core + combat scheduler rewritten from scratch (v7322 mechanics: 0.18s deflect window, RetainGuard pulse, server-feedback calibration, geometric sweep with reach fallback, VIM-first PC / native-touch mobile, tap-only)
+    VNY // REMNANT v5.74
+    v5.74: every feature module rewritten from scratch (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -159,71 +159,68 @@ local GUARD_HOSTILE_R  = 7      -- hold guard while a hostile is this close
 -- GHOST_FADE removed (game no longer has ghosts)
 
 ------------ config defaults ------------
+-- VNY REMNANT config module (rewritten from scratch, schema v3)
+-- Only intended disk write: remnant_config.json (validated JSON, atomic-ish save)
 local DEFAULT_CFG = {
-    -- combat (defaults: parry + npc/zombie, anti-feint, combo predict, deflect zone)
-    parry_on       = true,
-    auto_reblock   = true,   -- internal guard engine: reblock tap after BlockImpact
-    dodge_on       = false,
+    parry_on = true,
+    auto_reblock = true,
+    dodge_on = false,
     auto_unsheathe = true,
-    face_enemy     = true,
-    instant_face   = false,
-    skip_party     = true,
-    skip_clan      = true,
-    threat_strict  = false,
-    parry_visual   = false,
-    anti_feint     = true,
-    combo_predict  = true,
-    -- safety
+    face_enemy = true,
+    instant_face = false,
+    skip_party = true,
+    skip_clan = true,
+    threat_strict = false,
+    parry_visual = false,
+    anti_feint = true,
+    combo_predict = true,
     esp_exhaustion = true,
-    guard_dodge    = false,
+    guard_dodge = false,
     guard_dodge_pct = 85,
     matchup_overlay = true,
-    -- visual (ESP on, lore + fragments off)
-    parry_zone     = true,
-    esp_on         = true,
-    esp_players    = true,
-    esp_npcs       = true,
-    esp_frags      = false,
-    esp_lore       = false,
-    esp_weapon     = true,
-    esp_hp         = true,
-    esp_dist       = true,
-    esp_range      = 200,
-    col_player     = {229, 72, 77},
-    col_npc        = {200, 150, 50},
-    col_frag       = {255, 255, 255},
-    col_lore       = {255, 50, 50},
-    col_ally       = {76, 195, 138},
-    hl_fill        = 0.82,
-    hl_outline     = 0.15,
-    -- system
-    scan_range     = 30,
-    debug          = false,
-    key_menu       = "RightShift",
-    key_unhook     = "Delete",
-    key_parry      = "",
-    key_dodge      = "",
-    key_esp        = "",
-    key_whitelist  = "MouseButton3",
-    hud_visible    = true,
-    hud_scale      = 11,
+    parry_zone = true,
+    esp_on = true,
+    esp_players = true,
+    esp_npcs = true,
+    esp_frags = false,
+    esp_lore = false,
+    esp_weapon = true,
+    esp_hp = true,
+    esp_dist = true,
+    esp_range = 200,
+    col_player = {229, 72, 77},
+    col_npc = {200, 150, 50},
+    col_frag = {255, 255, 255},
+    col_lore = {255, 50, 50},
+    col_ally = {76, 195, 138},
+    hl_fill = 0.82,
+    hl_outline = 0.15,
+    scan_range = 30,
+    debug = false,
+    key_menu = "RightShift",
+    key_unhook = "Delete",
+    key_parry = "",
+    key_dodge = "",
+    key_esp = "",
+    key_whitelist = "MouseButton3",
+    hud_visible = true,
+    hud_scale = 11,
     arena_hud_visible = true,
     arena_hud_scale = 12,
-    -- automation
-    auto_collect   = true,
+    auto_collect = true,
     ignore_fragment_weight = true,
-    skin_changer   = false,
-    no_fall_stun   = false,
-    fast_draw      = false,
-    auto_counter   = true,
-    smart_counter  = true,
-    counter_exh    = 65,
+    skin_changer = false,
+    no_fall_stun = false,
+    fast_draw = false,
+    auto_counter = true,
+    smart_counter = true,
+    counter_exh = 65,
     counter_backoff = 4,
-    fast_strike    = false,
-    npc_parry      = true,
-    zombie_parry   = true,
-    npc_parry_dbg  = false,
-    whitelist      = {},
+    fast_strike = false,
+    npc_parry = true,
+    zombie_parry = true,
+    npc_parry_dbg = false,
+    whitelist = {},
 }
 
 ------------ config save/load v2 (validated, auto-load + auto-save) ------------
@@ -233,17 +230,17 @@ local load_config
 local autosave_config_tick
 do
     local CFG_PATH = "remnant_config.json"
-    local CONFIG_VERSION = 3  -- v3: reset stale v2 defaults (parry flash off, auto features on)
+    local CONFIG_VERSION = 3
     local HttpService = game:GetService("HttpService")
 
-    local function deep_copy(t)
-        if type(t) ~= "table" then return t end
-        local c = {}
-        for k, v in pairs(t) do c[k] = deep_copy(v) end
-        return c
+    local function deep_copy(v)
+        if type(v) ~= "table" then return v end
+        local out = {}
+        for k, val in pairs(v) do out[k] = deep_copy(val) end
+        return out
     end
 
-    local function clamp_num(key, v)
+    local function clamp_number(key, v)
         if key == "hud_scale" or key == "arena_hud_scale" then return math.clamp(v, 8, 18) end
         if key == "scan_range" then return math.clamp(v, 5, 200) end
         if key == "esp_range" then return math.clamp(v, 50, 1000) end
@@ -254,38 +251,47 @@ do
         return v
     end
 
-    local function color_from_any(v, def)
-        if typeof(v) == "Color3" then
-            return Color3.fromRGB(math.floor(math.clamp(v.R, 0, 1) * 255 + 0.5), math.floor(math.clamp(v.G, 0, 1) * 255 + 0.5), math.floor(math.clamp(v.B, 0, 1) * 255 + 0.5))
+    local function to_color3(v, def)
+        local tv = type(v)
+        if typeof and typeof(v) == "Color3" then
+            return Color3.fromRGB(
+                math.floor(math.clamp(v.R, 0, 1) * 255 + 0.5),
+                math.floor(math.clamp(v.G, 0, 1) * 255 + 0.5),
+                math.floor(math.clamp(v.B, 0, 1) * 255 + 0.5))
         end
-        if type(v) == "table" and #v == 3 then
+        if tv == "table" and #v == 3 then
             local r, g, b = tonumber(v[1]), tonumber(v[2]), tonumber(v[3])
             if r and g and b and r == r and g == g and b == b then
-                return Color3.fromRGB(math.clamp(math.floor(r + 0.5), 0, 255), math.clamp(math.floor(g + 0.5), 0, 255), math.clamp(math.floor(b + 0.5), 0, 255))
+                return Color3.fromRGB(
+                    math.clamp(math.floor(r + 0.5), 0, 255),
+                    math.clamp(math.floor(g + 0.5), 0, 255),
+                    math.clamp(math.floor(b + 0.5), 0, 255))
             end
         end
         return Color3.fromRGB(def[1], def[2], def[3])
     end
 
-    local function sanitize(key, def, v)
+    local function sanitize_value(key, def, v)
         if key == "whitelist" then
             local list = {}
             if type(v) == "table" then
                 for _, name in ipairs(v) do
-                    if type(name) == "string" and #name > 0 and #name <= 40 then list[#list + 1] = name end
-                    if #list >= 100 then break end
+                    if type(name) == "string" and #name > 0 and #name <= 40 then
+                        list[#list + 1] = name
+                        if #list >= 100 then break end
+                    end
                 end
             end
             return list
         end
-        if key:sub(1, 4) == "col_" then return color_from_any(v, def) end
+        if key:sub(1, 4) == "col_" then return to_color3(v, def) end
         if type(def) == "boolean" then
             if type(v) == "boolean" then return v end
             return def
         end
         if type(def) == "number" then
             if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return def end
-            return clamp_num(key, v)
+            return clamp_number(key, v)
         end
         if type(def) == "string" then
             if type(v) == "string" and #v <= 64 then return v end
@@ -294,11 +300,11 @@ do
         return deep_copy(def)
     end
 
-    local function encode_settings(c)
+    local function serialize_settings(cfg)
         local out = {}
-        for k, v in pairs(c) do
-            if type(k) == "string" and k:sub(1, 4) == "col_" and typeof(v) == "Color3" then
-                out[k] = {math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5)}
+        for k, v in pairs(cfg) do
+            if type(k) == "string" and k:sub(1, 4) == "col_" and typeof and typeof(v) == "Color3" then
+                out[k] = { math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5) }
             elseif type(v) ~= "function" then
                 out[k] = deep_copy(v)
             end
@@ -306,10 +312,11 @@ do
         return out
     end
 
-    function save_config(c)
+    function save_config(cfg)
         local ok, err = pcall(function()
             if type(writefile) ~= "function" then return end
-            writefile(CFG_PATH, HttpService:JSONEncode({ version = CONFIG_VERSION, settings = encode_settings(c) }))
+            local payload = HttpService:JSONEncode({ version = CONFIG_VERSION, settings = serialize_settings(cfg) })
+            writefile(CFG_PATH, payload)
         end)
         return ok, err
     end
@@ -327,7 +334,7 @@ do
         end
         local out = {}
         for k, def in pairs(DEFAULT_CFG) do
-            out[k] = sanitize(k, def, data.settings[k])
+            out[k] = sanitize_value(k, def, data.settings[k])
         end
         return out
     end
@@ -340,31 +347,28 @@ do
             C[k] = deep_copy(v)
         end
     end
-
     local saved = load_config()
     if saved then
         for k, v in pairs(saved) do
             if DEFAULT_CFG[k] ~= nil then C[k] = v end
         end
     else
-        -- first launch or old schema: write clean v2 defaults once
         save_config(C)
     end
 
-    local last_json = nil
-    local function current_json()
-        local ok, js = pcall(function() return HttpService:JSONEncode(encode_settings(C)) end)
+    local function snapshot(cfg)
+        local ok, js = pcall(function() return HttpService:JSONEncode(serialize_settings(cfg)) end)
         if ok and type(js) == "string" then return js end
         return nil
     end
-    last_json = current_json()
+    local last_snapshot = snapshot(C)
 
     function autosave_config_tick()
-        local cur = current_json()
+        local cur = snapshot(C)
         if not cur then return end
-        if last_json == nil then last_json = cur; return end
-        if cur == last_json then return end
-        last_json = cur
+        if last_snapshot == nil then last_snapshot = cur; return end
+        if cur == last_snapshot then return end
+        last_snapshot = cur
         save_config(C)
     end
 end
@@ -753,20 +757,20 @@ local classify_pit_mode, pit_status_suffix, detect_arena_gui
 do
 local _pit_dumped = false
 
--- pit mode classification: raw header text -> { short, full, color }
+-- pit mode classification + arena detection + PvP-safe zones (v5.74 rewrite)
 local PIT_MODES = {
-    ["KING OF THE PIT"]  = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
-    ["KING"]             = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
-    ["LAST MAN STANDING"]= { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
-    ["LMS"]              = { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
-    ["CREW BATTLE"]      = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
-    ["CREW"]             = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
-    ["TEAM ELIMINATION"] = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
-    ["TEAM"]             = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
-    ["DOUBLES"]          = { short = "2v2",  full = "Doubles",            color = "#4dabf7" },
-    ["DUEL"]             = { short = "1v1",  full = "Duel",               color = "#e5484d" },
-    ["THE PIT"]          = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
-    ["PIT"]              = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
+    ["KING OF THE PIT"]   = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
+    ["KING"]              = { short = "KING", full = "King of the Pit",    color = "#f0a500" },
+    ["LAST MAN STANDING"] = { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
+    ["LMS"]               = { short = "LMS",  full = "Last Man Standing",  color = "#e5484d" },
+    ["CREW BATTLE"]       = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
+    ["CREW"]              = { short = "CREW", full = "Crew Battle",        color = "#9775fa" },
+    ["TEAM ELIMINATION"]  = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
+    ["TEAM"]              = { short = "TEAM", full = "Team Elimination",   color = "#4dabf7" },
+    ["DOUBLES"]           = { short = "2v2",  full = "Doubles",            color = "#4dabf7" },
+    ["DUEL"]              = { short = "1v1",  full = "Duel",               color = "#e5484d" },
+    ["THE PIT"]           = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
+    ["PIT"]               = { short = "1v1",  full = "The Pit",            color = "#e5484d" },
 }
 local PIT_MODE_KEYS = {}
 for k in pairs(PIT_MODES) do PIT_MODE_KEYS[#PIT_MODE_KEYS + 1] = k end
@@ -775,16 +779,13 @@ table.sort(PIT_MODE_KEYS, function(a, b) return #a > #b end)
 function classify_pit_mode(raw)
     if raw == nil or raw == "" then return nil end
     raw = string.upper(tostring(raw))
-    local m = PIT_MODES[raw]
-    if m then return m end
-    -- longest key first: "KING OF THE PIT" must win over "PIT"
+    if PIT_MODES[raw] then return PIT_MODES[raw] end
     for _, key in ipairs(PIT_MODE_KEYS) do
         if raw:find(key, 1, true) then return PIT_MODES[key] end
     end
     return { short = raw:sub(1, 8), full = raw, color = "#b5b5b5" }
 end
 
--- PitRotation.mode (camelCase from server JSON) -> display header
 local PIT_ROTATION_MODE = {
     King = "KING OF THE PIT", Crew = "CREW BATTLE", Team = "TEAM ELIMINATION",
     LMS = "LAST MAN STANDING", LMSCup = "LAST MAN STANDING",
@@ -813,27 +814,29 @@ local function read_pit_rotation()
     local rs = game:GetService("ReplicatedStorage")
     local raw = rs:GetAttribute("PitRotation")
     if type(raw) ~= "string" or raw == "" then return nil end
-    local hs = game:GetService("HttpService")
-    local ok, data = pcall(function() return hs:JSONDecode(raw) end)
+    local ok, data = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
     if ok and type(data) == "table" then return data end
     return nil
 end
 
-local function pit_pick_nearest(char_map)
-    local opp, best
-    local my = LP.Character
-    local my_hrp = my and my:FindFirstChild("HumanoidRootPart")
-    for char in pairs(char_map) do
-        if char and char.Parent then
-            local r = char:FindFirstChild("HumanoidRootPart")
-            local h = char:FindFirstChildOfClass("Humanoid")
-            if r and h and h.Health > 0 then
-                local d = my_hrp and (r.Position - my_hrp.Position).Magnitude or 0
-                if not best or d < best then best = d; opp = char end
+local function pit_pick_nearest(fighters)
+    local best_char, best_dist = nil, nil
+    local me = LP.Character
+    local my_root = me and me:FindFirstChild("HumanoidRootPart")
+    for ch in pairs(fighters) do
+        if ch and ch.Parent then
+            local r = ch:FindFirstChild("HumanoidRootPart")
+            local h = ch:FindFirstChildOfClass("Humanoid")
+            if r and h and (tonumber(h.Health) or 0) > 0 then
+                local d = my_root and (r.Position - my_root.Position).Magnitude or 0
+                if not best_dist or d < best_dist then
+                    best_dist = d
+                    best_char = ch
+                end
             end
         end
     end
-    return opp
+    return best_char
 end
 
 local function detect_arena_gui_inner()
@@ -848,7 +851,7 @@ local function detect_arena_gui_inner()
         pcall(function() hud_enabled = pit_hud.Enabled end)
     end
 
-    -- AUTHORITATIVE: server replicates full pit state in ReplicatedStorage.PitRotation JSON
+    -- authoritative source: ReplicatedStorage.PitRotation JSON (server state)
     local data = read_pit_rotation()
     if data then
         S.pit_data = data
@@ -859,32 +862,26 @@ local function detect_arena_gui_inner()
             S.arena_mode = PIT_ROTATION_MODE[mode_raw] or string.upper(mode_raw)
         end
         S.in_arena_building = hud_enabled == true
-
         local fighters = {}
         local i_am_fighter, my_alive = false, false
         if type(data.fighters) == "table" then
             for _, f in ipairs(data.fighters) do
                 if type(f) == "table" and f.id ~= nil then
-                    local alive = f.alive ~= false
+                    local is_alive_f = f.alive ~= false
                     local p = Players:GetPlayerByUserId(f.id)
-                    if p and p ~= LP and p.Character and alive then
-                        fighters[p.Character] = true
-                    end
+                    if p and p ~= LP and p.Character and is_alive_f then fighters[p.Character] = true end
                     if f.id == LP.UserId then
                         i_am_fighter = true
-                        my_alive = alive
+                        my_alive = is_alive_f
                     end
                 end
             end
         end
-        local fighting_now = i_am_fighter and my_alive
-        S.in_arena = fighting_now
+        S.in_arena = i_am_fighter and my_alive
         if S.in_arena_building or i_am_fighter then
             S.arena_fighters = fighters
             S.arena_opp = pit_pick_nearest(fighters)
         else
-            -- PitRotation is a global server attribute: outside the pit building and
-            -- not in the match, do not leak the pit mode/fighters into street HUD.
             S.arena_fighters = {}
             S.arena_opp = nil
             S.arena_mode = ""
@@ -892,67 +889,70 @@ local function detect_arena_gui_inner()
         return
     end
 
-    -- FALLBACK: older/custom servers without PitRotation attribute -> parse PitHud labels
-    S.pit_data = nil; S.pit_phase = nil; S.pit_seconds = nil
+    -- fallback for servers without PitRotation: parse visible PitHud texts
+    S.pit_data = nil
+    S.pit_phase = nil
+    S.pit_seconds = nil
     S.in_arena_building = hud_enabled == true
     if not hud_enabled or not pit_hud then
-        S.in_arena = false; S.arena_opp = nil; S.arena_fighters = {}
+        S.in_arena = false
+        S.arena_opp = nil
+        S.arena_fighters = {}
         if not hud_enabled then S.arena_mode = "" end
         return
     end
 
-    local all_texts = {}
+    local texts = {}
     pcall(function()
         for _, d in ipairs(pit_hud:GetDescendants()) do
             if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
                 local txt = (d.Text or ""):match("^%s*(.-)%s*$")
-                if txt ~= "" then all_texts[#all_texts + 1] = txt end
+                if txt ~= "" then texts[#texts + 1] = txt end
             end
         end
     end)
 
-    local header_text, best_len = "", 0
-    -- Prefer the real Header label when present; off-screen mode cards also have
-    -- Visible=true and must not override it.
+    local function match_key(up)
+        if PIT_MODES[up] then return up end
+        for _, k in ipairs(PIT_MODE_KEYS) do
+            if up:find(k, 1, true) then return k end
+        end
+        return nil
+    end
+
+    local header_text = ""
     pcall(function()
         local hdr = pit_hud:FindFirstChild("Header", true)
         if hdr and hdr:IsA("TextLabel") and hdr.Visible and hdr.Text ~= "" then
             local up = string.upper((hdr.Text or ""):match("^%s*(.-)%s*$"))
-            local key = PIT_MODES[up] and up or nil
-            if not key then
-                for _, k in ipairs(PIT_MODE_KEYS) do
-                    if up:find(k, 1, true) then key = k; break end
-                end
-            end
-            if key then header_text = key; best_len = 1000 end
+            if match_key(up) then header_text = match_key(up) end
         end
     end)
-    if best_len < 1000 then
-        for _, txt in ipairs(all_texts) do
-            local up = string.upper(txt)
-            local key = PIT_MODES[up] and up or nil
-            if not key then
-                for _, k in ipairs(PIT_MODE_KEYS) do
-                    if up:find(k, 1, true) then key = k; break end
-                end
+    if header_text == "" then
+        local best_len = 0
+        for _, txt in ipairs(texts) do
+            local key = match_key(string.upper(txt))
+            if key and #key > best_len then
+                best_len = #key
+                header_text = key
             end
-            if key and #key > best_len then best_len = #key; header_text = key end
         end
     end
     S.arena_mode = header_text
 
-    local function has_name(txt, pname)
-        if type(pname) ~= "string" or #pname < 3 then return false end
-        return string.find(string.lower(txt), string.lower(pname), 1, true) ~= nil
+    local function contains_name(txt, name)
+        if type(name) ~= "string" or #name < 3 then return false end
+        return string.find(string.lower(txt), string.lower(name), 1, true) ~= nil
     end
+
     local fighters = {}
     local i_am_fighting = false
-    for _, txt in ipairs(all_texts) do
-        if has_name(txt, LP.Name) or has_name(txt, LP.DisplayName) then
+    for _, txt in ipairs(texts) do
+        if contains_name(txt, LP.Name) or contains_name(txt, LP.DisplayName) then
             i_am_fighting = true
         else
             for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= LP and (has_name(txt, p.Name) or has_name(txt, p.DisplayName)) then
+                if p ~= LP and (contains_name(txt, p.Name) or contains_name(txt, p.DisplayName)) then
                     if p.Character then fighters[p.Character] = true end
                 end
             end
@@ -984,10 +984,10 @@ local function detect_arena_gui_inner()
         end
         if drawn then i_am_fighting = true end
     end
-    local opp = pit_pick_nearest(fighters)
+    local nearest = pit_pick_nearest(fighters)
     if i_am_fighting then
         S.in_arena = true
-        S.arena_opp = opp
+        S.arena_opp = nearest
         S.arena_fighters = fighters
     elseif next(fighters) ~= nil then
         S.in_arena = false
@@ -1000,29 +1000,23 @@ local function detect_arena_gui_inner()
     end
 end
 
--- PvP-safe zones: Sewers / Tunnel / Sanctuary / Cave / Church + Pit 2ND FLOOR ONLY.
--- Pit is a 3-storey carpark: only its 2nd floor (gallery, DuellingPitSafeZoneBarrier
--- boxes) has no PvP -> parry disabled there. Other pit floors and the ramp/stairs
--- keep PvP + parry enabled (S.in_arena_building alone is NOT a safe zone).
--- Training Hall is ALWAYS parry-open (IsInTrainingZone / zone "Training"): the NPC
--- dummies there must be parriable.
--- Same client controller runs on PC and mobile, so zone detection is identical on both.
+-- PvP-safe zones: City street and Training are parry-open; Pit only its 2nd-floor
+-- gallery (DuellingPitSafeZoneBarrier boxes) is safe; Sewer/Tunnel/Sanctuary/Cave/
+-- Church zones are safe. Training overrides always.
 local _tp_ctrl_ref = nil
 local _tp_ctrl_next_try = 0
 local function update_pvp_safe()
     local now = tick()
     local safe = false
-    -- Pit 2nd floor (gallery): inside any of the 16 DuellingPitSafeZoneBarrier boxes
-    -- under Map.Functionals["1v1Zone"] (same IsPointInBoxes test the game uses).
     pcall(function()
         local map = workspace:FindFirstChild("Map")
         local funcs = map and map:FindFirstChild("Functionals")
-        local zoneFolder = funcs and funcs:FindFirstChild("1v1Zone")
-        local barrier = zoneFolder and zoneFolder:FindFirstChild("DuellingPitSafeZoneBarrier")
+        local zone_folder = funcs and funcs:FindFirstChild("1v1Zone")
+        local barrier = zone_folder and zone_folder:FindFirstChild("DuellingPitSafeZoneBarrier")
         local ch = LP.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if barrier and hrp then
-            local p = hrp.Position
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        if barrier and root then
+            local p = root.Position
             for _, part in ipairs(barrier:GetChildren()) do
                 if part:IsA("BasePart") then
                     local lp = part.CFrame:PointToObjectSpace(p)
@@ -1047,7 +1041,6 @@ local function update_pvp_safe()
     local zone = nil
     if _tp_ctrl_ref and _tp_ctrl_ref.GetCurrentZone then
         pcall(function()
-            -- GetCurrentZone(false) = settled current zone; (true) = transit destination.
             zone = _tp_ctrl_ref.GetCurrentZone(false)
             if (type(zone) ~= "string" or zone == "") and _tp_ctrl_ref.GetCurrentZone then
                 local dst = _tp_ctrl_ref.GetCurrentZone(true)
@@ -1057,14 +1050,13 @@ local function update_pvp_safe()
             end
         end)
     end
-    local in_training_attr = (LP:GetAttribute("IsInTrainingZone") == true)
+    local in_training = (LP:GetAttribute("IsInTrainingZone") == true)
     local zone_training = (type(zone) == "string" and zone == "Training")
     if type(zone) == "string" and zone ~= "" then
         S.current_zone = zone
         if zone ~= "City" and zone ~= "Training" then safe = true end
     end
-    -- Training Hall is always parry-open against the NPC dummies
-    if in_training_attr or zone_training then safe = false end
+    if in_training or zone_training then safe = false end
     S.pvp_safe = safe
 end
 
@@ -2671,77 +2663,69 @@ function press_dodge()
 end
 end
 
------------- party check (from dump: PartyUpdated + RequestPartySync remotes) ------------
-local party_cache = {}   -- [char] = { v = bool, t = tick() }
+------------ party / clan / whitelist (rewritten from scratch) ------------
+-- All three checks are cached per character. During an active Pit fight every
+-- other fighter is an opponent, so ally filters are bypassed (parry always defends;
+-- counter skips only outside Pit through should_react below).
+local party_cache = {}
+local clan_cache = {}
+local wl_cache = {}
+local _my_clan = nil
+local _my_clan_t = 0
 local PARTY_CACHE_TTL = 2.0
--- hook PartyUpdated + RequestPartySync to track party in real-time
+local CLAN_CACHE_TTL = 5.0
+local WL_CACHE_TTL = 3.0
+
+local function _read_party_ids(data)
+    local ids = {}
+    if type(data) ~= "table" then return ids end
+    local members = data.Members or data.members or data.PartyMembers or data.players
+    if type(members) ~= "table" then members = data end
+    for _, v in pairs(members) do
+        local id = nil
+        if type(v) == "number" then
+            id = v
+        elseif type(v) == "string" then
+            id = tonumber(v)
+        elseif type(v) == "table" then
+            id = v.UserId or v.userId or v.UserID or v.Id or v.id or v.User or v.user
+        end
+        if type(id) == "number" then ids[id] = true end
+    end
+    if next(ids) == nil then
+        local leader = data.LeaderUserId or data.leaderUserId or data.Leader
+        if type(leader) == "number" then ids[leader] = true end
+    end
+    return ids
+end
+
 pcall(function()
     local cr = game:GetService("ReplicatedStorage"):FindFirstChild("CombatRemotes")
     if not cr then return end
-    local pu = cr:FindFirstChild("PartyUpdated")
-    local pd = cr:FindFirstChild("PartyDisbanded")
-    local rps = cr:FindFirstChild("RequestPartySync")
+    local party_updated = cr:FindFirstChild("PartyUpdated")
+    local party_disbanded = cr:FindFirstChild("PartyDisbanded")
+    local party_sync = cr:FindFirstChild("RequestPartySync")
 
-    local function read_party_members(data)
-        -- Accepts {Members={userIds...}}, {members=...}, plain array, or array of member tables
-        local members = nil
-        if type(data) == "table" then
-            members = data.Members or data.members or data.PartyMembers or data.players
-            if type(members) ~= "table" then members = data end
-        end
-        local set = {}
-        if type(members) == "table" then
-            for _, v in pairs(members) do
-                local id = nil
-                if type(v) == "number" then
-                    id = v
-                elseif type(v) == "string" then
-                    id = tonumber(v)
-                elseif type(v) == "table" then
-                    id = v.UserId or v.userId or v.UserID or v.Id or v.id or v.User or v.user
-                end
-                if type(id) == "number" then set[id] = true end
-            end
-        end
-        if type(data) == "table" and next(set) == nil then
-            local leader = data.LeaderUserId or data.leaderUserId or data.Leader
-            if type(leader) == "number" then set[leader] = true end
-        end
-        return set
-    end
-
-    local function apply_party_snapshot(data)
-        S.party_members = read_party_members(data)
+    local function apply_snapshot(data)
+        S.party_members = _read_party_ids(data)
         party_cache = {}
-        if C.debug then
-            local n = 0
-            for _ in pairs(S.party_members) do n = n + 1 end
-            dbg(fmt("party: synced %d members", n))
+    end
+    if party_updated and party_updated:IsA("RemoteEvent") then
+        party_updated.OnClientEvent:Connect(apply_snapshot)
+    end
+    if party_disbanded and party_disbanded:IsA("RemoteEvent") then
+        party_disbanded.OnClientEvent:Connect(function() apply_snapshot(nil) end)
+    end
+    if party_sync and party_sync:IsA("RemoteFunction") then
+        local function pull()
+            local ok, data = pcall(function() return party_sync:InvokeServer() end)
+            if ok then apply_snapshot(data) end
         end
-    end
-
-    if pu and pu:IsA("RemoteEvent") then
-        pu.OnClientEvent:Connect(function(data)
-            apply_party_snapshot(data)
-        end)
-    end
-    if pd and pd:IsA("RemoteEvent") then
-        pd.OnClientEvent:Connect(function()
-            apply_party_snapshot(nil)
-            if C.debug then dbg("party: disbanded") end
-        end)
-    end
-    if rps and rps:IsA("RemoteFunction") then
-        local function sync_now()
-            local ok, data = pcall(function() return rps:InvokeServer() end)
-            if ok then apply_party_snapshot(data) end
-        end
-        task.spawn(sync_now)
-        -- fallback poll: push event can be missed on join / respawn / custom servers
+        task.spawn(pull)
         task.spawn(function()
             while S.running do
                 task.wait(5.0)
-                sync_now()
+                pull()
             end
         end)
     end
@@ -2749,85 +2733,87 @@ end)
 
 local function is_party_member(char)
     if not C.skip_party then return false end
-    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
+    if S.in_arena then return false end
     local now = tick()
     local cached = party_cache[char]
     if cached and (now - cached.t) < PARTY_CACHE_TTL then return cached.v end
     local p = Players:GetPlayerFromCharacter(char)
-    if not p then party_cache[char] = { v = false, t = now }; return false end
-    local result = false
-    if S.party_members[p.UserId] then
-        result = true
+    if not p then
+        party_cache[char] = { v = false, t = now }
+        return false
     end
-    if not result and LP.Team and p.Team and LP.Team == p.Team and LP.Team.Name ~= "Neutral" then
-        result = true
+    local member = false
+    if S.party_members and S.party_members[p.UserId] then member = true end
+    if not member and LP.Team and p.Team and LP.Team == p.Team and LP.Team.Name ~= "Neutral" then
+        member = true
     end
-    party_cache[char] = { v = result, t = now }
-    return result
+    party_cache[char] = { v = member, t = now }
+    return member
 end
 
------------- faction/clan check (from dump: @FactionId attribute on players) ------------
-local clan_cache = {}   -- [char] = { v = bool, t = tick() }
-local CLAN_CACHE_TTL = 5.0
-local _my_faction = nil
-local _my_faction_t = 0
-
-local function get_my_faction()
+local function _current_clan_id()
     local now = tick()
-    if _my_faction ~= nil and (now - _my_faction_t) < CLAN_CACHE_TTL then return _my_faction end
-    _my_faction_t = now
+    if _my_clan ~= nil and (now - _my_clan_t) < CLAN_CACHE_TTL then return _my_clan end
+    _my_clan_t = now
     local id = false
     pcall(function()
-        -- game uses @FactionId (UUID string) on Player objects
-        id = LP:GetAttribute("FactionId")
-        if id == nil or id == "" then id = false end
+        local v = LP:GetAttribute("FactionId")
+        if v ~= nil and v ~= "" then id = v end
     end)
-    _my_faction = id
+    _my_clan = id
     return id
 end
 
 local function is_clan_member(char)
     if not C.skip_clan then return false end
-    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
+    if S.in_arena then return false end
     local now = tick()
     local cached = clan_cache[char]
     if cached and (now - cached.t) < CLAN_CACHE_TTL then return cached.v end
-
-    local my_faction = get_my_faction()
-    if not my_faction then clan_cache[char] = { v = false, t = now }; return false end
-
+    local mine = _current_clan_id()
+    if not mine then
+        clan_cache[char] = { v = false, t = now }
+        return false
+    end
     local p = Players:GetPlayerFromCharacter(char)
-    if not p then clan_cache[char] = { v = false, t = now }; return false end
-
-    local result = false
+    if not p then
+        clan_cache[char] = { v = false, t = now }
+        return false
+    end
+    local same = false
     pcall(function()
-        local their_faction = p:GetAttribute("FactionId")
-        if their_faction and their_faction ~= "" and their_faction == my_faction then result = true end
+        local theirs = p:GetAttribute("FactionId")
+        if theirs ~= nil and theirs ~= "" and theirs == mine then same = true end
     end)
-
-    clan_cache[char] = { v = result, t = now }
-    return result
+    clan_cache[char] = { v = same, t = now }
+    return same
 end
 
--- whitelist check: match DisplayName
-local wl_cache = {} -- [char] = {v=bool, t=tick}
-local WL_CACHE_TTL = 3.0
 local function is_whitelisted(char)
     if not char or #C.whitelist == 0 then return false end
-    if S.in_arena then return false end  -- Pit: every other fighter is an opponent
+    if S.in_arena then return false end
     local now = tick()
     local cached = wl_cache[char]
     if cached and (now - cached.t) < WL_CACHE_TTL then return cached.v end
-    local result = false
-    local plr = Players:GetPlayerFromCharacter(char)
-    if plr then
-        local dn = plr.DisplayName
+    local listed = false
+    local p = Players:GetPlayerFromCharacter(char)
+    if p then
+        local dn = p.DisplayName
         for _, name in ipairs(C.whitelist) do
-            if name == dn then result = true; break end
+            if name == dn then listed = true; break end
         end
     end
-    wl_cache[char] = { v = result, t = now }
-    return result
+    wl_cache[char] = { v = listed, t = now }
+    return listed
+end
+
+-- should auto-counter / offense react to this character? Parry always defends;
+-- ally filtering only applies to offensive reactions (Pit override handled inside).
+local function should_react(char)
+    if is_party_member(char) or is_clan_member(char) or is_whitelisted(char) then
+        return false
+    end
+    return true
 end
 
 ------------ shared caches (combat + esp) ------------
@@ -2853,63 +2839,65 @@ local function get_players_cached()
 end
 
 ------------ entity management ------------
+-- Rewritten (v5.74): players + NPC models near us, sorted by distance. Party/clan/
+-- whitelisted players stay in the list so ESP can mark them as allies and the Pit
+-- can treat every other fighter as an opponent; combat decides reactions separately.
 local function refresh_combat()
     local now = tick()
     if now - S.ent_stamp < 0.5 then return end
     S.ent_stamp = now
 
     local me = LP.Character
-    if not me then S.combat_ents = {}; return end
-    local mr = hrp(me)
+    local mr = me and hrp(me)
     if not mr then S.combat_ents = {}; return end
     local mp = mr.Position
-    local range = C.scan_range * 1.5
+    local max_dist = C.scan_range * 1.5
     local list = {}
-    local plrs, pc = get_players_cached()
-
+    local plrs, player_chars = get_players_cached()
+    local function add_char(ch, anim)
+        if not anim then return end
+        local r = hrp(ch)
+        if r and mag(mp, r.Position) <= max_dist then
+            list[#list + 1] = { char = ch, anim = anim, key = tostring(ch) }
+        end
+    end
     for _, p in ipairs(plrs) do
-        if p ~= LP and p.Character then
-            -- Keep party/clan/whitelist players in the entity list: ESP shows them
-            -- as allies outside Pit, and Pit treats them as opponents.
-            local r = hrp(p.Character)
-            if r and mag(mp, r.Position) <= range then
-                local ok, h = alive(p.Character)
-                if ok then
-                    local a = get_anim(p.Character)
-                    if a then list[#list+1] = { char = p.Character, anim = a, key = tostring(p.Character) } end
+        local ch = p.Character
+        if p ~= LP and ch then
+            local ok = alive(ch)
+            if ok then add_char(ch, get_anim(ch)) end
+        end
+    end
+
+    local function scan_models(parent, depth)
+        if depth > 3 then return end
+        local ok, children = pcall(parent.GetChildren, parent)
+        if not ok then return end
+        for _, obj in ipairs(children) do
+            if obj:IsA("Model") then
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    if not player_chars[obj] and obj ~= me and (tonumber(hum.Health) or 0) > 0 then
+                        add_char(obj, get_anim(obj))
+                    end
+                else
+                    scan_models(obj, depth + 1)
                 end
+            elseif obj:IsA("Folder") then
+                scan_models(obj, depth + 1)
             end
         end
     end
+    scan_models(workspace, 0)
 
-    local function scan(parent, depth)
-        if depth > 3 then return end
-        local ok, ch = pcall(parent.GetChildren, parent)
-        if not ok then return end
-        for _, obj in ipairs(ch) do
-            if obj:IsA("Model") then
-                local h = obj:FindFirstChildOfClass("Humanoid")
-                if h and not pc[obj] and obj ~= me then
-                    local r = hrp(obj)
-                    if r and mag(mp, r.Position) <= range and h.Health > 0 then
-                        local a = get_anim(obj)
-                        if a then list[#list+1] = { char = obj, anim = a, key = tostring(obj) } end
-                    end
-                elseif not h then scan(obj, depth + 1) end
-            elseif obj:IsA("Folder") then scan(obj, depth + 1) end
-        end
+    for ch in pairs(weapon_cache) do
+        if not ch.Parent then weapon_cache[ch] = nil end
     end
-    scan(workspace, 0)
-
-    -- gc weapon cache + party cache
-    for char, _ in pairs(weapon_cache) do
-        if not char.Parent then weapon_cache[char] = nil end
+    for ch in pairs(party_cache) do
+        if not ch.Parent then party_cache[ch] = nil end
     end
-    for char, _ in pairs(party_cache) do
-        if not char.Parent then party_cache[char] = nil end
-    end
-    for char, _ in pairs(clan_cache) do
-        if not char.Parent then clan_cache[char] = nil end
+    for ch in pairs(clan_cache) do
+        if not ch.Parent then clan_cache[ch] = nil end
     end
 
     table.sort(list, function(a, b)
@@ -2921,80 +2909,68 @@ local function refresh_combat()
     S.combat_ents = list
 end
 
--- fragment detection (from dump: MeshPart "ScrapFragment" tag="RemnantScrapFragment")
--- trans=0.00 = spawned/collectible, trans=1.00 = picked up / not spawned
--- NO ProximityPrompts exist, NO scraps exist as separate items
--- fragments stay in S.fragments always; ESP checks transparency before showing
-
+-- fragment discovery: tagged fragments + Map.Functionals.Fragments + NearbyReveal keys
 local is_alive, is_frag_visible
 do
 local FRAG_TAG = "RemnantScrapFragment"
-
 function is_alive(inst)
     if not inst or not inst.Parent then return false end
     local ok, r = pcall(inst.IsDescendantOf, inst, workspace)
     return ok and r
 end
 local is_valid_frag = is_alive
-
--- check if a fragment is currently visible (spawned, collectible)
+local function frag_part(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst end
+    local ok, part = pcall(function() return inst:FindFirstChildWhichIsA("BasePart", true) end)
+    if ok and part then return part end
+    return nil
+end
 function is_frag_visible(inst)
     if not is_alive(inst) then return false end
-    if inst:IsA("BasePart") then return inst.Transparency < 0.5 end
-    local part = inst:FindFirstChildWhichIsA("BasePart", true)
-    return part and part.Transparency < 0.5
+    local part = frag_part(inst)
+    return part ~= nil and (tonumber(part.Transparency) or 1) < 0.5
 end
-
--- register ALL tagged fragments (keep them forever, check visibility at render time)
--- also re-scan periodically because streaming can load tagged instances after initial GetTagged
 local function rescan_fragments()
     local ok, tagged = pcall(CS.GetTagged, CS, FRAG_TAG)
-    if ok then
-        local count = 0
+    if ok and type(tagged) == "table" then
         for _, f in ipairs(tagged) do
-            if is_alive(f) and not S.fragments[f] then
-                S.fragments[f] = true
-                count += 1
+            if is_alive(f) and not S.fragments[f] then S.fragments[f] = true end
+        end
+    end
+    pcall(function()
+        local map = workspace:FindFirstChild("Map")
+        local funcs = map and map:FindFirstChild("Functionals")
+        local folder = funcs and funcs:FindFirstChild("Fragments")
+        if folder then
+            for _, f in ipairs(folder:GetChildren()) do
+                if is_alive(f) and not S.fragments[f] then S.fragments[f] = true end
             end
         end
-        if count > 0 then dbg(fmt("fragments: found %d new (%d total)", count, #tagged)) end
-    end
+    end)
 end
-
 pcall(function()
     rescan_fragments()
     CS:GetInstanceAddedSignal(FRAG_TAG):Connect(function(i)
-        if is_alive(i) then S.fragments[i] = true; dbg("fragment added: " .. i:GetFullName()) end
+        if is_alive(i) then S.fragments[i] = true end
     end)
     CS:GetInstanceRemovedSignal(FRAG_TAG):Connect(function(i)
         S.fragments[i] = nil
     end)
-end)
-
--- also try direct path scan as fallback (fragments at Workspace.Map.Functionals.Fragments)
-pcall(function()
-    local frag_folder = workspace:FindFirstChild("Map")
-        and workspace.Map:FindFirstChild("Functionals")
-        and workspace.Map.Functionals:FindFirstChild("Fragments")
-    if frag_folder then
-        for _, f in ipairs(frag_folder:GetChildren()) do
-            if f:IsA("BasePart") and f.Name == "ScrapFragment" and not S.fragments[f] then
-                S.fragments[f] = true
-            end
-        end
-        -- listen for new fragments in this folder
-        frag_folder.ChildAdded:Connect(function(f)
-            if f:IsA("BasePart") and f.Name == "ScrapFragment" then
-                S.fragments[f] = true
-            end
+    local map = workspace:FindFirstChild("Map")
+    local funcs = map and map:FindFirstChild("Functionals")
+    local folder = funcs and funcs:FindFirstChild("Fragments")
+    if folder then
+        folder.ChildAdded:Connect(function(f)
+            if is_alive(f) then S.fragments[f] = true end
         end)
-        dbg(fmt("fragments: direct scan found %d in Fragments folder", #frag_folder:GetChildren()))
+        folder.ChildRemoved:Connect(function(f)
+            S.fragments[f] = nil
+        end)
     end
 end)
-
--- periodic re-scan and cleanup
 task.spawn(function()
-    task.wait(5)
+    task.wait(4)
     while S.running do
         rescan_fragments()
         for inst in pairs(S.fragments) do
@@ -3004,341 +2980,264 @@ task.spawn(function()
     end
 end)
 
------------- auto-collect fragments ------------
--- dual approach: (1) press E via VIM through game's interaction system
---                (2) also fire FragmentCollectRequest directly as fallback
--- game's OnInteract fires the same remote, but VIM ensures we match the game's
--- targeted fragment. also call RequestFragmentSync periodically to keep state fresh.
-local FRAG_COLLECT_RADIUS = 7      -- slightly under server's 8 for safety
-local FRAG_COLLECT_CD = 0.55       -- cooldown between collection attempts
-local FRAG_DIRECT_CD = 0.5         -- cooldown per fragment for direct remote fire
+------------ auto-collect fragments (v5.74 rewrite) ------------
+-- Collect uses the game's native Interact path (E / Touch "Interact"), which asks
+-- the server with the real fragment Handle. A direct FragmentCollectRequest(handle)
+-- is fired as a fallback only when the Handle can be resolved from the NearbyReveal
+-- source keys (the v7322 remote expects a Handle string, not a position id).
+local FRAG_RADIUS = 7
+local FRAG_COLLECT_CD = 0.55
+local FRAG_DIRECT_CD = 0.5
 local _frag_last_press = 0
-local _frag_collected_set = {}     -- [inst] = true, already collected
-local _frag_rejected_set = {}      -- [fid] = tick(), last rejection time
-local _frag_direct_last = {}       -- [inst] = tick(), last direct fire time
-local _frag_collect_remote = nil   -- FragmentCollectRequest remote
-local _frag_sync_remote = nil      -- RequestFragmentSync remote function
-local _frag_first_seen = {}        -- [inst] = tick(), when first seen as visible
-local _frag_total_collected = 0
-local _frag_total_rejected = 0
+local _frag_direct_last = {}
+local _frag_rejected_until = {}
+local _frag_seen = {}
+local _frag_collect_remote = nil
+local _frag_sync_remote = nil
 
--- helper: simulate pressing E (interact key)
 local function _press_interact()
     if not C.auto_collect or not S.is_active() then return end
     if _isMobile and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Interact", true) end)
-        task.delay(0.05, function()
-            pcall(function() _inputDispatcher.Touch("Interact", false) end)
-        end)
+        task.delay(0.05, function() pcall(function() _inputDispatcher.Touch("Interact", false) end) end)
     elseif VIM then
-        pcall(function()
-            VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-        end)
-        task.delay(0.05, function()
-            pcall(function()
-                VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-            end)
-        end)
+        pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game) end)
+        task.delay(0.05, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game) end) end)
     elseif keypress then
-        pcall(function() keypress(0x45) end) -- E key
-        task.delay(0.05, function()
-            pcall(function() keyrelease(0x45) end)
-        end)
+        pcall(function() keypress(0x45) end)
+        task.delay(0.05, function() pcall(function() keyrelease(0x45) end) end)
     end
 end
 
--- helper: generate fragment id from position (matches game's format exactly)
-local function _frag_id(pos)
-    return fmt("%.1f_%.1f_%.1f", pos.X, pos.Y, pos.Z)
-end
-
--- setup: find remotes + listen for confirmations
-do
-    local ok, err = pcall(function()
-        local _RS = game:GetService("ReplicatedStorage")
-        local cr = _RS:FindFirstChild("CombatRemotes") or _RS:WaitForChild("CombatRemotes", 10)
-        if not cr then warn("[vny-dev] CombatRemotes NOT FOUND for frag"); return end
-
-        _frag_collect_remote = cr:FindFirstChild("FragmentCollectRequest")
-        _frag_sync_remote = cr:FindFirstChild("RequestFragmentSync")
-        warn(fmt("[vny-dev] frag remotes: collect=%s sync=%s",
-            tostring(_frag_collect_remote ~= nil), tostring(_frag_sync_remote ~= nil)))
-
-        local conf = cr:FindFirstChild("FragmentCollected")
-        if conf then conf.OnClientEvent:Connect(function(id, total)
-            _frag_total_collected += 1
-            warn(fmt("[vny-dev] FRAG COLLECTED #%d! id=%s total=%s", _frag_total_collected, tostring(id), tostring(total)))
-            for inst in pairs(S.fragments) do
-                if is_alive(inst) and inst:IsA("BasePart") then
-                    if _frag_id(inst.Position) == tostring(id) then
-                        _frag_collected_set[inst] = true
-                    end
-                end
-            end
-            _frag_rejected_set[tostring(id)] = nil
-        end) end
-
-        local rej = cr:FindFirstChild("FragmentCollectRejected")
-        if rej then rej.OnClientEvent:Connect(function(id, reason)
-            _frag_total_rejected += 1
-            local rid = tostring(id)
-            _frag_rejected_set[rid] = tick()
-            if _frag_total_rejected <= 5 then
-                warn(fmt("[vny-dev] FRAG REJECTED #%d: id=%s reason=%s", _frag_total_rejected, rid, tostring(reason)))
-            elseif _frag_total_rejected % 10 == 0 then
-                warn(fmt("[vny-dev] frag rejections: %d total (latest: %s)", _frag_total_rejected, tostring(reason)))
-            end
-        end) end
-
-        warn("[vny-dev] frag listeners connected")
+local function _frag_handle_for(inst, pos)
+    local h = nil
+    pcall(function()
+        if inst.GetAttribute then h = inst:GetAttribute("Handle") end
     end)
-    if not ok then warn("[vny-dev] frag listener setup error: " .. tostring(err)) end
+    if type(h) == "string" and #h > 0 then return h end
+    -- revealed clones strip Handle; the source key in PlayerGui.NearbyReveal.Scrap
+    -- keeps it and the clone preserves the same world position.
+    local found = nil
+    pcall(function()
+        local pg = LP:FindFirstChild("PlayerGui")
+        local nb = pg and pg:FindFirstChild("NearbyReveal")
+        local scrap = nb and nb:FindFirstChild("Scrap")
+        if not scrap or not pos then return end
+        for _, key in ipairs(scrap:GetChildren()) do
+            local kh = key:GetAttribute("Handle")
+            if type(kh) == "string" and #kh > 0 then
+                local kp = key:IsA("BasePart") and key.Position or nil
+                if not kp then
+                    local pp = key.PrimaryPart or (key.FindFirstChildWhichIsA and key:FindFirstChildWhichIsA("BasePart", true))
+                    kp = pp and pp.Position
+                end
+                if kp and (kp - pos).Magnitude <= 4 then found = kh; break end
+            end
+        end
+    end)
+    return found
 end
 
--- sync task: call RequestFragmentSync periodically to keep server state alive
-task.spawn(function()
-    task.wait(3)
-    while S.running do
-        if C.auto_collect and _frag_sync_remote then
-            pcall(function()
-                local result = _frag_sync_remote:InvokeServer()
-                if result then
-                    warn(fmt("[vny-dev] frag sync result: %s", tostring(result)))
-                end
-            end)
-        end
-        task.wait(30)
+pcall(function()
+    local rs = game:GetService("ReplicatedStorage")
+    local cr = rs:FindFirstChild("CombatRemotes")
+    if not cr then return end
+    _frag_collect_remote = cr:FindFirstChild("FragmentCollectRequest")
+    _frag_sync_remote = cr:FindFirstChild("RequestFragmentSync")
+    local collected = cr:FindFirstChild("FragmentCollected")
+    if collected then
+        S.conns.frag_collected = collected.OnClientEvent:Connect(function(handle, total)
+            if type(handle) == "string" then _frag_rejected_until[handle] = nil end
+        end)
+    end
+    local rejected = cr:FindFirstChild("FragmentCollectRejected")
+    if rejected then
+        S.conns.frag_rejected = rejected.OnClientEvent:Connect(function(handle, reason)
+            if handle ~= nil then
+                _frag_rejected_until[tostring(handle)] = tick()
+            end
+        end)
     end
 end)
 
--- main collect loop
-task.spawn(function()
-    task.wait(5)
-    warn(fmt("[vny-dev] frag loop START: auto_collect=%s vim=%s remote=%s",
-        tostring(C.auto_collect), tostring(VIM ~= nil), tostring(_frag_collect_remote ~= nil)))
-    local _last_log = 0
-    while S.running do
-        local now = tick()
-        if C.auto_collect and (now - _frag_last_press) >= FRAG_COLLECT_CD then
-            local char = LP.Character
-            local root = char and char:FindFirstChild("HumanoidRootPart")
-            if root then
-                local my_pos = root.Position
-                local nearest_inst = nil
-                local nearest_dist = FRAG_COLLECT_RADIUS + 1
-
-                -- periodic status log
-                if now - _last_log > 10 then
-                    _last_log = now
-                    local total, visible, fresh = 0, 0, 0
+if true then
+    task.spawn(function()
+        task.wait(4)
+        while S.running do
+            if C.auto_collect and _frag_sync_remote then
+                pcall(function() _frag_sync_remote:InvokeServer() end)
+            end
+            task.wait(30)
+        end
+    end)
+    task.spawn(function()
+        task.wait(4)
+        while S.running do
+            local now = tick()
+            if C.auto_collect and (now - _frag_last_press) >= FRAG_COLLECT_CD then
+                local ch = LP.Character
+                local root = ch and hrp(ch)
+                if root then
+                    local mp = root.Position
+                    local best, best_dist, best_fresh = nil, FRAG_RADIUS + 1, nil
                     for inst in pairs(S.fragments) do
-                        total += 1
-                        if is_alive(inst) and inst:IsA("BasePart") and inst.Transparency < 0.5 then
-                            visible += 1
-                            local seen = _frag_first_seen[inst]
-                            if seen and (now - seen) < 30 then fresh += 1 end
-                        end
-                    end
-                    warn(fmt("[vny-dev] frags: %d total, %d visible, %d fresh, %d collected, %d rejected",
-                        total, visible, fresh, _frag_total_collected, _frag_total_rejected))
-                end
-
-                -- find nearest visible fragment in collection radius
-                -- prioritize freshly appeared fragments over old ones
-                local nearest_fresh = nil
-                local nearest_fresh_dist = FRAG_COLLECT_RADIUS + 1
-                for inst in pairs(S.fragments) do
-                    if _frag_collected_set[inst] then continue end
-                    if is_alive(inst) and inst:IsA("BasePart") and inst.Transparency < 0.5 then
-                        if not _frag_first_seen[inst] then
-                            _frag_first_seen[inst] = now
-                        end
-                        local fid = _frag_id(inst.Position)
-                        -- skip recently rejected (wait 10s before retry)
-                        local rej_time = _frag_rejected_set[fid]
-                        if rej_time and (now - rej_time) < 10 then continue end
-
-                        local dist = (inst.Position - my_pos).Magnitude
-                        if dist <= FRAG_COLLECT_RADIUS then
-                            local seen = _frag_first_seen[inst]
-                            if seen and (now - seen) < 30 and dist < nearest_fresh_dist then
-                                nearest_fresh = inst
-                                nearest_fresh_dist = dist
-                            end
-                            if dist < nearest_dist then
-                                nearest_inst = inst
-                                nearest_dist = dist
+                        if is_alive(inst) and is_frag_visible(inst) then
+                            local part = frag_part(inst)
+                            if part then
+                                local pos = part.Position
+                                local d = (pos - mp).Magnitude
+                                if d <= FRAG_RADIUS then
+                                    local handle = _frag_handle_for(inst, pos)
+                                    local key = handle or tostring(inst)
+                                    local rej = _frag_rejected_until[key]
+                                    if not rej or (now - rej) >= 10 then
+                                        if not _frag_seen[inst] then _frag_seen[inst] = now end
+                                        local fresh = (now - _frag_seen[inst]) < 30
+                                        local better = false
+                                        if not best then
+                                            better = true
+                                        elseif fresh and not best_fresh then
+                                            better = true
+                                        elseif fresh == best_fresh and d < best_dist then
+                                            better = true
+                                        end
+                                        if better then
+                                            best, best_dist, best_fresh = { inst = inst, part = part, handle = handle, pos = pos }, d, fresh
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
-                end
-
-                local target = nearest_fresh or nearest_inst
-                local target_dist = nearest_fresh and nearest_fresh_dist or nearest_dist
-
-                if target then
-                    _frag_last_press = now
-                    local fid = _frag_id(target.Position)
-
-                    -- approach 1: press E (through game's interaction system)
-                    _press_interact()
-
-                    -- approach 2: also fire remote directly after short delay
-                    if _frag_collect_remote then
-                        local last_direct = _frag_direct_last[target]
-                        if not last_direct or (now - last_direct) >= FRAG_DIRECT_CD then
-                            _frag_direct_last[target] = now
+                    if best then
+                        _frag_last_press = now
+                        _press_interact()
+                        local target = best
+                        local target_key = target.handle or tostring(target.inst)
+                        local last_direct = _frag_direct_last[target.inst]
+                        if _frag_collect_remote and target.handle and (not last_direct or (now - last_direct) >= FRAG_DIRECT_CD) then
+                            _frag_direct_last[target.inst] = now
                             task.delay(0.15, function()
-                                if C.auto_collect and not _frag_collected_set[target] then
-                                    pcall(function() _frag_collect_remote:FireServer(fid) end)
+                                if C.auto_collect and is_frag_visible(target.inst) then
+                                    local rej = _frag_rejected_until[target_key]
+                                    if not rej or (tick() - rej) >= 10 then
+                                        pcall(function() _frag_collect_remote:FireServer(target.handle) end)
+                                    end
                                 end
                             end)
                         end
                     end
-
-                    warn(fmt("[vny-dev] FRAG TRY: d=%.1f id=%s fresh=%s",
-                        target_dist, fid, tostring(_frag_first_seen[target] and (now - _frag_first_seen[target]) < 30)))
                 end
             end
+            if now - (S._frag_gc_at or 0) > 5 then
+                S._frag_gc_at = now
+                for inst in pairs(_frag_seen) do
+                    if not is_alive(inst) then _frag_seen[inst] = nil; _frag_direct_last[inst] = nil end
+                end
+            end
+            task.wait(0.2)
         end
-        -- gc dead fragment refs
-        for inst in pairs(_frag_first_seen) do
-            if not is_alive(inst) then _frag_first_seen[inst] = nil end
-        end
-        for inst in pairs(_frag_direct_last) do
-            if not is_alive(inst) then _frag_direct_last[inst] = nil end
-        end
-        task.wait(0.25)
-    end
-end)
+    end)
+end
 end
 
 ------------ ignore fragment weight (remove fragment carry sprint slow) ------------
--- Game MovementController.UpdateFragmentCount(n) feeds MovementRules.Speed:
---   sprint speed *= 1 - min(n * FRAGMENT_SPRINT_PENALTY_PER_FRAGMENT, FRAGMENT_MAX_SPRINT_PENALTY)
---   = 1 - min(n * 0.03, 0.6)
--- The controller keeps that count in a module local. We mirror the real count from
--- UpdateFragmentCount / RequestFragmentSync, and while the toggle is on we push 0
--- into the controller; the toggle-off restores the real count.
+-- v7322 MovementController reads LocalPlayer:GetAttribute("CarriedCrates") in
+-- SetSpeed and the live controller listens to that attribute's Changed signal.
+-- While the toggle is ON we mirror the real server count and force the local
+-- attribute to 0; turning it OFF restores the mirrored real count.
 local apply_ignore_fragment_weight
 do
-    -- v7322 MovementController: UpdateFragmentCount() takes NO argument and simply
-    -- recalculates speed; SetSpeed reads fragmentCount from
-    -- LocalPlayer:GetAttribute("CarriedCrates"). To ignore the weight we mirror the
-    -- real count and temporarily force the LOCAL attribute to 0 while the toggle is on,
-    -- restoring the real count when the toggle is turned off.
-    local wf_mc = nil
-    local wf_real_count = 0
-    local wf_applying = false
-
-    local function wf_try_require()
-        if wf_mc then return wf_mc end
-        pcall(function()
-            local ps = LP:FindFirstChild("PlayerScripts") or LP:WaitForChild("PlayerScripts", 5)
-            local controllers = ps and ps:FindFirstChild("Controllers")
-            local mc = controllers and controllers:FindFirstChild("MovementController")
-            if not mc then return end
-            local mod = require(mc)
-            if type(mod) == "table" and type(mod.UpdateFragmentCount) == "function" then
-                wf_mc = mod
-            end
-        end)
-        return wf_mc
-    end
-
-    local function wf_get_attr()
+    local real_count = 0
+    local applying = false
+    local function read_attr()
         local v = 0
         pcall(function() v = tonumber(LP:GetAttribute("CarriedCrates")) or 0 end)
         if v < 0 then v = 0 end
         return v
     end
-
-    local function wf_push()
-        local mc = wf_try_require()
-        local target = 0
-        if not C.ignore_fragment_weight then target = wf_real_count end
-        wf_applying = true
+    local function update_movement()
         pcall(function()
-            if wf_get_attr() ~= target then
-                LP:SetAttribute("CarriedCrates", target)
+            local ps = LP:FindFirstChild("PlayerScripts") or LP:WaitForChild("PlayerScripts", 5)
+            local ctrl = ps and ps:FindFirstChild("Controllers")
+            local mc = ctrl and ctrl:FindFirstChild("MovementController")
+            if not mc then return end
+            local mod = require(mc)
+            if type(mod) == "table" and type(mod.UpdateFragmentCount) == "function" then
+                mod.UpdateFragmentCount()
             end
         end)
-        if mc then
-            pcall(function() mc.UpdateFragmentCount() end)
-        end
-        wf_applying = false
     end
-    apply_ignore_fragment_weight = wf_push
-
-    local function wf_set_real(n)
+    local function push()
+        local target = C.ignore_fragment_weight and 0 or real_count
+        applying = true
+        if read_attr() ~= target then
+            pcall(function() LP:SetAttribute("CarriedCrates", target) end)
+        end
+        update_movement()
+        applying = false
+    end
+    apply_ignore_fragment_weight = push
+    local function set_real(n)
         n = tonumber(n) or 0
         if n < 0 then n = 0 end
-        wf_real_count = n
+        real_count = n
         S.frag_count = n
-        wf_push()
+        push()
     end
 
-    local function wf_on_attr()
-        if wf_applying then return end
-        local v = wf_get_attr()
+    local function on_attr_changed()
+        if applying then return end
+        local cur = read_attr()
         if C.ignore_fragment_weight then
-            if v ~= 0 then
-                wf_real_count = v
-                S.frag_count = v
-                wf_push()
+            if cur ~= 0 then
+                real_count = cur
+                S.frag_count = cur
+                push()
             end
         else
-            wf_real_count = v
-            S.frag_count = v
-        end
-    end
-
-    local function wf_bind_remotes()
-        pcall(function()
-            S.conns.wf_attr = LP:GetAttributeChangedSignal("CarriedCrates"):Connect(wf_on_attr)
-        end)
-        local rs = game:GetService("ReplicatedStorage")
-        local cr = rs:FindFirstChild("CombatRemotes")
-        local ev = cr and cr:FindFirstChild("UpdateFragmentCount")
-        local sync = cr and cr:FindFirstChild("RequestFragmentSync")
-        if not ev or not sync then
-            local ok, rems = pcall(function()
-                local sh = rs:WaitForChild("Shared", 5)
-                local re = sh and sh:WaitForChild("RemoteEvents", 5)
-                return re and require(re)
-            end)
-            if ok and type(rems) == "table" then
-                ev = ev or rems.UpdateFragmentCount
-                sync = sync or rems.RequestFragmentSync
-            end
-        end
-        if ev and ev:IsA("RemoteEvent") then
-            S.conns.wf_frag = ev.OnClientEvent:Connect(function(who, count)
-                if who == LP then wf_set_real(count) end
-            end)
-        end
-        if sync and sync:IsA("RemoteFunction") then
-            task.spawn(function()
-                local ok, counts = pcall(function() return sync:InvokeServer() end)
-                if ok and type(counts) == "table" and counts[LP] ~= nil then
-                    wf_set_real(counts[LP])
-                end
-            end)
+            real_count = cur
+            S.frag_count = cur
         end
     end
 
     task.spawn(function()
-        wf_real_count = wf_get_attr()
-        S.frag_count = wf_real_count
-        wf_try_require()
-        wf_bind_remotes()
-        wf_push()
+        real_count = read_attr()
+        S.frag_count = real_count
+        pcall(function()
+            local rs = game:GetService("ReplicatedStorage")
+            local cr = rs:FindFirstChild("CombatRemotes")
+            local sync = cr and cr:FindFirstChild("RequestFragmentSync")
+            local upd = cr and cr:FindFirstChild("UpdateFragmentCount")
+            if upd then
+                S.conns.frag_count = upd.OnClientEvent:Connect(function(who, count)
+                    if who == LP then set_real(count) end
+                end)
+            end
+            if sync then
+                task.spawn(function()
+                    local ok, counts = pcall(function() return sync:InvokeServer() end)
+                    if ok and type(counts) == "table" and counts[LP] ~= nil then
+                        set_real(counts[LP])
+                    end
+                end)
+            end
+            S.conns.frag_attr = LP:GetAttributeChangedSignal("CarriedCrates"):Connect(on_attr_changed)
+        end)
+        push()
         while S.running do
             if C.ignore_fragment_weight then
-                if wf_get_attr() ~= 0 then wf_push() end
+                if read_attr() ~= 0 then push() end
             else
-                local cur = wf_get_attr()
-                if cur ~= wf_real_count then wf_real_count = cur; S.frag_count = cur end
+                local cur = read_attr()
+                if cur ~= real_count then
+                    if cur == 0 and real_count > 0 then
+                        push()
+                    else
+                        real_count = cur
+                        S.frag_count = cur
+                    end
+                end
             end
             task.wait(0.15)
         end
@@ -3350,47 +3249,22 @@ local get_weapon_name  -- forward declaration (defined in weapon detection secti
 local WEAPON_EXH_ON_PARRY, ZOMBIE_KNOWN_HIT_TP, _npc_marker_tp, _npc_hit_tp, _npc_record_hit, _counter_backoff_until, _counter_fire_time, _counter_last_attacker, _counter_next_allowed
 do
 ------------ smart auto-counter (weapon-aware + exhaustion-aware) ------------
--- DeflectSuccess args (verified in-game 2026-12-28):
---   a1 = attacker character name (string)
---   a2 = defender character (our character model)
---   a3 = endlagData = { attack = serverTime, block = serverTime, dodge = serverTime }
---        a3.attack is when OUR DEFLECT_ENDLAG recovery ends. In practice it arrives
---        with only ~0-50 ms left on the clock.
---   a4 = attack sequence number, a5 = metadata table {victim, attacker, seq, kind...}
--- After our auto-parry, the game ALSO applies UNBLOCK_ENDLAG when the block is
--- released: attack locked until release + UNBLOCK_ENDLAG_ATTACK (0.10 s).
--- So the real attack-ready moment = max(a3.attack, block_release + 0.10 s).
--- Pressing before that is rejected or buffered; therefore the first press is
--- scheduled for that exact moment and a short retry loop keeps re-pressing for
--- 0.85 s in case timing drifts.  DeflectedKnockback = exact "counter got parried".
--- Public build: no trace file, no console output.
-
--- fast strike: compare full animation durations (AnimationTimingCache dump) and only
--- counter when OUR next M1 combo swing is the fastest one for the equipped weapon.
---   Katana   durations: Combo1 1.0833 | Combo2 1.1667 | Combo3 1.0000 | Combo4 1.1333  -> Combo3
---   Naginata durations: Combo1 1.0000 | Combo2 1.4833 | Combo3 1.1667 | Combo4 1.7500  -> Combo1
---   Pistol: normal M1 always fires ShotAimed (only M1 option, no combo choice) -> always allowed
-local WEAPON_FASTEST_COMBO = {
-    Katana   = 3,
-    Naginata = 1,
-}
-
--- exhaustion cost when OUR attack gets parried (current combat patch values)
+-- Counter after a successful DeflectSuccess:
+--   * ready moment = max(DEFLECT_ENDLAG.attack, block release + UNBLOCK_ENDLAG_ATTACK)
+--   * press M1 at that moment, retry briefly while the game rejects/queues it
+--   * never counter a non-final Naginata shaft phase while the blade is still coming
+--   * skip party/clan/whitelisted attackers (parry itself still defends)
+--   * smart mode checks range, attacker state, other threats, exhaustion worst case,
+--     and per-attacker parry history before committing
+local WEAPON_FASTEST_COMBO = { Katana = 3, Naginata = 1 }
 WEAPON_EXH_ON_PARRY = { Katana = 17, Naginata = 22, Pistol = 15 }
-local SMART_BACKOFF_TIME = 3          -- seconds to pause after counter gets parried
-local COUNTER_FALLBACK_DELAY = 0.15   -- used only when no timing data exists
-local UNBLOCK_ENDLAG_ATTACK = 0.10    -- CombatConfig.UNBLOCK_ENDLAG_ATTACK
-local COUNTER_TRACE_ON = false        -- public: never writes trace files
-
--- horde zombie / NPC attack timing learned live:
---   hitStart marker gives the swing marker clip time; the first observed hit
---   (DeflectSuccess / BlockImpact / HP drop) refines the real impact clip time.
+local SMART_BACKOFF_TIME = 3
+local COUNTER_FALLBACK_DELAY = 0.15
+local UNBLOCK_ENDLAG_ATTACK = 0.10
 local ZOMBIE_SWING_ANIM_IDS = { ["rbxassetid://100443143131164"] = true }
--- Live dump (zombie_dump.txt): horde attack track len=2.000, hitStart keyframe at clip
--- time 0.600 (hitEnd 0.933), speed = role AttackSpeed 0.78/1.20/1.35 -> clip-time based.
 ZOMBIE_KNOWN_HIT_TP = { ["rbxassetid://100443143131164"] = 0.600 }
-_npc_marker_tp = {}   -- [anim_key] = clip time of hitStart marker
-_npc_hit_tp = {}      -- [anim_key] = clip time where the hit actually lands
+_npc_marker_tp = {}
+_npc_hit_tp = {}
 
 function _npc_record_hit(anim_key, tp)
     if not anim_key or type(tp) ~= "number" or tp <= 0.02 then return end
@@ -3417,69 +3291,34 @@ local function _npc_calibrate_attacker(attacker_name)
     end
 end
 
-local function _counter_log(...)
-    if C.debug and _real_warn then _real_warn(...) end
-end
-
--- lightweight file trace: appended buffer, rewritten on each counter event
-local _ctrace_lines = {}
-local function _ctrace(msg)
-    if not COUNTER_TRACE_ON then return end
-    local line = string.format("%.2f %s", tick() % 100000, tostring(msg))
-    _ctrace_lines[#_ctrace_lines + 1] = line
-    if #_ctrace_lines > 500 then table.remove(_ctrace_lines, 1) end
-    pcall(function()
-        if type(writefile) == "function" then
-            writefile("vny_counter_trace.txt", table.concat(_ctrace_lines, "\n") .. "\n")
-        end
-    end)
-end
-
-_counter_backoff_until = 0       -- tick() when backoff expires
-_counter_fire_time = 0           -- tick() when the counter attempt started
-local _counter_last_event = 0          -- debounce duplicate DeflectSuccess events
-_counter_last_attacker = nil     -- per-attacker counter debounce
+_counter_backoff_until = 0
+_counter_fire_time = 0
+local _counter_last_event = 0
+_counter_last_attacker = nil
 local _counter_last_attacker_t = 0
-_counter_next_allowed = 0        -- minimum gap between two counter attempts
-local _counter_attack_confirmed_at = 0 -- tick() of last AttackConfirmed for our character
-local _counter_last_press_at = 0       -- tick() of last M1 press
+_counter_next_allowed = 0
+local _counter_attack_confirmed_at = 0
+local _counter_last_press_at = 0
 local _counter_last_reject = ""
 local _counter_last_reject_at = 0
 local _counter_stats = { fired = 0, skipped_exh = 0, skipped_combo = 0, skipped_backoff = 0, parried = 0 }
 
--- PC: VIM mouse events ONLY. Never call InputDispatcher.Touch("Attack") on PC:
--- it creates a synthetic touch source in the game's HeldActions; if that source is
--- ever left held, HeldActions counts["Attack"] stays >= 1 and every further M1
--- (auto AND manual) is swallowed without an edge until respawn.
--- Mobile: InputDispatcher.Touch is the native path (same as parry/block).
 local function _press_m1()
-    -- HARD GATE: with auto counter OFF no synthetic attack input may ever leave this script.
     if not C.auto_counter or S.counter_locked or not S.is_active() then return false end
-    -- self-healing tap: release any stale hold FIRST (recovers from a lost release
-    -- under lag), then press and schedule two releases so a dropped input event
-    -- can never leave the game's HeldActions counter stuck at >=1 until respawn.
     if _isMobile and _inputDispatcher then
         pcall(function() _inputDispatcher.Touch("Attack", false) end)
         local ok = pcall(function() _inputDispatcher.Touch("Attack", true) end)
         if ok then
-            task.delay(0.05, function()
-                pcall(function() _inputDispatcher.Touch("Attack", false) end)
-            end)
-            task.delay(0.18, function()
-                pcall(function() _inputDispatcher.Touch("Attack", false) end)
-            end)
+            task.delay(0.05, function() pcall(function() _inputDispatcher.Touch("Attack", false) end) end)
+            task.delay(0.18, function() pcall(function() _inputDispatcher.Touch("Attack", false) end) end)
             return true
         end
     end
     if VIM then
         pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
         local ok = pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0) end)
-        task.delay(0.045, function()
-            pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
-        end)
-        task.delay(0.18, function()
-            pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
-        end)
+        task.delay(0.045, function() pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end) end)
+        task.delay(0.18, function() pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end) end)
         return ok
     end
     if mouse1press then
@@ -3491,7 +3330,6 @@ local function _press_m1()
     return false
 end
 
--- hard cancel: invalidates scheduled/retrying counters and releases synthetic M1
 S.cancel_counter = function()
     _counter_fire_time = 0
     _counter_last_event = 0
@@ -3506,7 +3344,6 @@ S.cancel_counter = function()
     end
 end
 
--- tolerant own-defender check: a2 may be Character, Player, name string, or nil
 local function _is_our_defender(v)
     if v == nil then return true end
     local mc = LP.Character
@@ -3524,7 +3361,6 @@ local function _is_our_defender(v)
     return false
 end
 
--- true while our own character is playing a known weapon attack animation
 local function _our_attack_playing()
     local mc = LP.Character
     if not mc then return false end
@@ -3533,31 +3369,21 @@ local function _our_attack_playing()
     local ok, tracks = pcall(anim.GetPlayingAnimationTracks, anim)
     if not ok or not tracks then return false end
     for _, tr in ipairs(tracks) do
-        if tr.Animation and ATTACKS[tr.Animation.AnimationId] and tr.Speed > 0 then
-            return true
-        end
+        if tr.Animation and ATTACKS[tr.Animation.AnimationId] and tr.Speed > 0 then return true end
     end
     return false
 end
 
--- Press M1 at first_delay, then retry until our attack animation starts or
--- AttackConfirmed arrives. Smart mode gates every press through the decision engine.
 local function _counter_swing(first_delay, attacker_char, attacker_name, attacker_is_npc)
     local fire_id = _counter_fire_time
     local attempt_noted = false
-    local function elapsed_ms() return (tick() - _counter_fire_time) * 1000 end
     local function still_valid()
-        if not C.auto_counter or S.counter_locked then _ctrace("  STOP auto_counter disabled"); return false end
-        if not S.is_active() then _ctrace("  STOP instance inactive/unhooked"); return false end
-        if _counter_fire_time <= 0 then _ctrace("  STOP window expired"); return false end
-        if _counter_fire_time ~= fire_id then _ctrace("  STOP superseded by new deflect"); return false end
+        if not C.auto_counter or S.counter_locked then return false end
+        if not S.is_active() then return false end
+        if _counter_fire_time <= 0 or _counter_fire_time ~= fire_id then return false end
         if C.smart_counter and S._smart_counter_gate then
-            local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
-            if not okg then
-                _ctrace("  SMART ABORT: " .. tostring(whyg))
-                _counter_log("[vny-dev] SMART ABORT (" .. tostring(whyg) .. ")")
-                return false
-            end
+            local okg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
+            if not okg then return false end
         end
         return true
     end
@@ -3566,10 +3392,10 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
         local mh = hrp(mc)
         if ah and mh then pcall(function() snap_face(mh, ah) end) end
     end
-    local function do_press(tag)
+    local function do_press()
         local mc = LP.Character
-        if not mc or not alive(mc) then _ctrace("  STOP no char/dead at press"); return false end
-        if _our_attack_playing() then _ctrace("  STOP attack anim already playing"); return false end
+        if not mc or not alive(mc) then return false end
+        if _our_attack_playing() then return false end
         if not attempt_noted and S._smart_note_attempt then
             attempt_noted = true
             S._smart_note_attempt(attacker_name)
@@ -3577,17 +3403,12 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
         face_attacker(mc)
         local ok = _press_m1()
         _counter_last_press_at = tick()
-        _ctrace(fmt("  PRESS %s ok=%s t=%.0fms", tag, tostring(ok), elapsed_ms()))
-        _counter_log(fmt("[vny-dev] COUNTER M1 %s ok=%s (dt=%.0fms)", tag, tostring(ok), elapsed_ms()))
-        return true
+        return ok
     end
     task.delay(first_delay, function()
         if not still_valid() then return end
-        if _counter_attack_confirmed_at > _counter_fire_time then
-            _ctrace("  STOP AttackConfirmed already seen before main press")
-            return
-        end
-        if not do_press("main") then return end
+        if _counter_attack_confirmed_at > _counter_fire_time then return end
+        if not do_press() then return end
         local press_at = _counter_last_press_at
         task.spawn(function()
             local retries = 0
@@ -3598,17 +3419,8 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
                 task.wait(0.02)
                 if not still_valid() then return end
                 local now_i = tick()
-                if _counter_attack_confirmed_at >= last_press - 0.01 then
-                    _ctrace(fmt("  RESULT AttackConfirmed (+%.0fms after last press, t=%.0fms)",
-                        (now_i - last_press) * 1000, elapsed_ms()))
-                    _counter_log("[vny-dev] COUNTER attack confirmed")
-                    return
-                end
-                if _our_attack_playing() then
-                    _ctrace(fmt("  RESULT attack animation started (+%.0fms after last press, t=%.0fms)",
-                        (now_i - last_press) * 1000, elapsed_ms()))
-                    return
-                end
+                if _counter_attack_confirmed_at >= last_press - 0.01 then return end
+                if _our_attack_playing() then return end
                 local rej_new = _counter_last_reject_at >= last_press - 0.01 and _counter_last_reject_at > last_reject_seen
                 if rej_new then
                     last_reject_seen = _counter_last_reject_at
@@ -3616,45 +3428,29 @@ local function _counter_swing(first_delay, attacker_char, attacker_name, attacke
                     if rr == "STUNNED" or rr == "GUARD_BROKEN" or rr == "DODGING"
                         or rr == "WEAPON_SHEATHED" or rr == "COMMITTED"
                         or rr == "ALREADY_ATTACKING" then
-                        _ctrace("  STOP hard reject: " .. rr)
                         return
                     end
-                    -- rejection = retry immediately, don't wait the full animation window
                     next_try_at = now_i
                 end
-                if now_i - _counter_fire_time > 0.9 then
-                    _ctrace(fmt("  STOP retry window elapsed (t=%.0fms)", elapsed_ms()))
-                    return
-                end
+                if now_i - _counter_fire_time > 0.9 then return end
                 if now_i >= next_try_at then
                     local mc = LP.Character
-                    if not mc or not alive(mc) then _ctrace("  STOP dead during retries"); return end
+                    if not mc or not alive(mc) then return end
                     if C.smart_counter and S._smart_counter_gate then
-                        local okg, whyg = S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id)
-                        if not okg then
-                            _ctrace("  SMART ABORT before retry: " .. tostring(whyg))
-                            _counter_log("[vny-dev] SMART ABORT before retry (" .. tostring(whyg) .. ")")
-                            return
-                        end
+                        if not S._smart_counter_gate(attacker_name, attacker_char, attacker_is_npc, fire_id) then return end
                     end
                     retries += 1
                     face_attacker(mc)
                     _press_m1()
                     _counter_last_press_at = tick()
                     last_press = _counter_last_press_at
-                    press_at = last_press
                     next_try_at = last_press + 0.115
-                    local fresh_rej2 = (_counter_last_reject_at > last_press - 0.5) and _counter_last_reject or "-"
-                    _ctrace(fmt("  RETRY #%d t=%.0fms last_reject=%s", retries, elapsed_ms(), tostring(fresh_rej2)))
-                    _counter_log(fmt("[vny-dev] COUNTER retry #%d t=%.0fms", retries, elapsed_ms()))
                 end
             end
-            _ctrace("  STOP retries exhausted")
         end)
     end)
 end
 
--- expire the counter window (parry outcome is detected via DeflectedKnockback)
 task.spawn(function()
     while S.running do
         task.wait(0.25)
@@ -3665,37 +3461,30 @@ task.spawn(function()
 end)
 
 do
-    local ok, err = pcall(function()
-        _ctrace("SETUP start (counter trace v5: vim-only + self-healing release)")
-        local _RS = game:GetService("ReplicatedStorage")
-        local cr = _RS:FindFirstChild("CombatRemotes") or _RS:WaitForChild("CombatRemotes", 10)
-        if not cr then _counter_log("[vny-dev] CombatRemotes NOT FOUND for counter"); _ctrace("SETUP FAIL no CombatRemotes"); return end
+    pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local cr = rs:FindFirstChild("CombatRemotes") or rs:WaitForChild("CombatRemotes", 10)
+        if not cr then return end
+        if S._counter_pending_p2 == nil then S._counter_pending_p2 = {} end
 
-        -- exact "our attack was deflected" signal -> backoff
         local deflected_back = cr:FindFirstChild("DeflectedKnockback")
         if deflected_back and deflected_back:IsA("RemoteEvent") then
-            deflected_back.OnClientEvent:Connect(function(...)
+            S.conns.counter_parried = deflected_back.OnClientEvent:Connect(function(...)
                 local t = tick()
                 local parrier = select(1, ...)
-                if type(parrier) == "string" and S._smart_note_parried then
-                    S._smart_note_parried(parrier)
-                end
+                if type(parrier) == "string" and S._smart_note_parried then S._smart_note_parried(parrier) end
                 if _counter_fire_time <= 0 then return end
                 if t - _counter_fire_time > 2.0 then _counter_fire_time = 0; return end
                 local back = C.smart_counter and SMART_BACKOFF_TIME or C.counter_backoff
                 _counter_backoff_until = t + back
                 _counter_stats.parried += 1
                 _counter_fire_time = 0
-                _ctrace(fmt("  EVENT DeflectedKnockback: COUNTER PARRIED -> backoff %.0fs", back))
-                _counter_log(fmt("[vny-dev] COUNTER PARRIED (DeflectedKnockback) — backing off %.0fs", back))
             end)
-        else
-            _ctrace("SETUP WARN DeflectedKnockback missing")
         end
 
         local confirmed = cr:FindFirstChild("AttackConfirmed")
         if confirmed and confirmed:IsA("RemoteEvent") then
-            confirmed.OnClientEvent:Connect(function(...)
+            S.conns.counter_confirmed = confirmed.OnClientEvent:Connect(function(...)
                 local me = LP.Character
                 if not me then return end
                 local t = tick()
@@ -3704,47 +3493,30 @@ do
                     if select(i, ...) == me then
                         _counter_attack_confirmed_at = t
                         local nxt = tonumber(c_args[3])
-                        if nxt and nxt >= 1 and nxt <= 4 then
-                            S.my_combo_next = math.floor(nxt)
-                        end
-                        if _counter_fire_time > 0 and (t - _counter_fire_time) < 3.0 then
-                            _ctrace(fmt("  EVENT AttackConfirmed our=true dt_attempt=%.0fms dt_last_press=%.0fms",
-                                (t - _counter_fire_time) * 1000,
-                                _counter_last_press_at > 0 and (t - _counter_last_press_at) * 1000 or -1))
-                        end
+                        if nxt and nxt >= 1 and nxt <= 4 then S.my_combo_next = math.floor(nxt) end
                         break
                     end
                 end
             end)
-        else
-            _ctrace("SETUP WARN AttackConfirmed missing")
         end
 
         local rejected = cr:FindFirstChild("AttackRejected")
         if rejected and rejected:IsA("RemoteEvent") then
-            rejected.OnClientEvent:Connect(function(...)
+            S.conns.counter_rejected = rejected.OnClientEvent:Connect(function(...)
                 local t = tick()
                 local args = { ... }
-                local reason = tostring(args[1] or "?")
-                _counter_last_reject = reason
+                _counter_last_reject = tostring(args[1] or "?")
                 _counter_last_reject_at = t
                 if args[3] == LP.Character and type(args[5]) == "number" then
                     local rev = math.floor(args[5])
                     if rev >= 1 and rev <= 4 then S.my_combo_next = rev end
                 end
-                if _counter_fire_time > 0 and (t - _counter_fire_time) < 3.0 then
-                    _ctrace(fmt("  EVENT AttackRejected reason=%s dt_attempt=%.0fms dt_last_press=%.0fms",
-                        reason, (t - _counter_fire_time) * 1000,
-                        _counter_last_press_at > 0 and (t - _counter_last_press_at) * 1000 or -1))
-                end
             end)
-        else
-            _ctrace("SETUP WARN AttackRejected missing")
         end
 
         local block_hit = cr:FindFirstChild("BlockImpact")
         if block_hit and block_hit:IsA("RemoteEvent") then
-            block_hit.OnClientEvent:Connect(function(attacker_name, defender_char)
+            S.conns.counter_blockimpact = block_hit.OnClientEvent:Connect(function(attacker_name, defender_char)
                 if _is_our_defender(defender_char) then
                     if S._counter_pending_p2 and type(attacker_name) == "string" then
                         S._counter_pending_p2[attacker_name] = nil
@@ -3755,12 +3527,8 @@ do
         end
 
         local deflect = cr:FindFirstChild("DeflectSuccess")
-        if not deflect then _counter_log("[vny-dev] DeflectSuccess remote NOT FOUND"); _ctrace("SETUP FAIL no DeflectSuccess"); return end
-        _counter_log("[vny-dev] smart-counter: DeflectSuccess hooked")
-        _ctrace("SETUP OK DeflectSuccess hooked")
-
-        deflect.OnClientEvent:Connect(function(attacker_name, defender_char, endlag_data, flag, meta)
-            -- verify this is OUR deflect
+        if not deflect then return end
+        S.conns.counter_deflect = deflect.OnClientEvent:Connect(function(attacker_name, defender_char, endlag_data, flag, meta)
             local my_char = LP.Character
             local ours = _is_our_defender(defender_char)
             local now_t = tick()
@@ -3768,30 +3536,9 @@ do
             if type(endlag_data) == "table" and type(endlag_data.attack) == "number" then
                 server_delta = endlag_data.attack - workspace:GetServerTimeNow()
             end
-            _ctrace(fmt("DS attacker=%s ours=%s auto=%s smart=%s fast=%s exh=%s a3atk=%s a3type=%s block_rel=%s repress=%s",
-                tostring(attacker_name), tostring(ours), tostring(C.auto_counter), tostring(C.smart_counter),
-                tostring(C.fast_strike), tostring(S.my_exhaustion),
-                server_delta and fmt("%+.0fms", server_delta * 1000) or "nil", type(endlag_data),
-                block_release_at and fmt("%+.0fms", (block_release_at - now_t) * 1000) or "nil",
-                _repress_at and fmt("%+.0fms", (_repress_at - now_t) * 1000) or "nil"))
-            if type(endlag_data) == "table" then
-                local keys = {}
-                for k, v in pairs(endlag_data) do
-                    if type(v) == "number" then
-                        keys[#keys + 1] = tostring(k) .. "=" .. fmt("%+.0fms", (v - workspace:GetServerTimeNow()) * 1000)
-                    else
-                        keys[#keys + 1] = tostring(k) .. "=" .. tostring(v)
-                    end
-                end
-                _ctrace("  a3 table: " .. table.concat(keys, " "))
-            end
+            if not ours then return end
 
-            if not ours then _ctrace("  SKIP not our defender"); return end
-
-            -- Naginata multi-phase / double-hit protection:
-            -- shaft (secondary, guard damage) is non-lethal; blade (primary) is lethal.
-            -- Never counter after deflecting the shaft while the blade is still coming;
-            -- re-arm the blade guard if needed, then counter immediately after the blade parry.
+            -- ---- non-final phase protection (Naginata two-phase attacks) ----
             do
                 local mp_char = nil
                 for _, ent in ipairs(S.combat_ents or {}) do
@@ -3834,7 +3581,6 @@ do
                 local meta_kind = type(meta) == "table" and tostring(meta.kind or "") or ""
                 local secondary_hit = (meta_kind == "secondary" or meta_kind == "secbox" or meta_kind == "shaft")
                 local final_primary = (meta_kind == "primary" or meta_kind == "blade")
-                if S._counter_pending_p2 == nil then S._counter_pending_p2 = {} end
                 local aname = tostring(attacker_name or "?")
                 local pend = S._counter_pending_p2[aname]
                 if pend and pend.until_t and now_t >= pend.until_t then
@@ -3853,9 +3599,7 @@ do
                     secondary_hit = true
                 end
                 if multi_phase and pend and not secondary_hit and not final_primary then
-                    if tr_tp == nil or tr_tp >= (atk_def.hit2 - 0.06) then
-                        final_primary = true
-                    end
+                    if tr_tp == nil or tr_tp >= (atk_def.hit2 - 0.06) then final_primary = true end
                 end
                 local future_guard = guard_future_pending and guard_future_pending(tick()) or false
                 local non_final = false
@@ -3888,7 +3632,6 @@ do
                                 aname .. "|p2safe",
                                 { char = mp_char, peak_dot = 1, attack_key = "safety|" .. aname .. "|" .. tostring(atk_def.hit2),
                                   weapon = atk_def.weapon, anim_id = tr_id, force_fresh = true })
-                            -- stop the main combat loop from adding a duplicate p2 demand
                             if tr_id then
                                 local tpref = tostring(mp_char) .. "|" .. tostring(tr_id) .. "|"
                                 for tk, tinf in pairs(S.tracking) do
@@ -3901,32 +3644,22 @@ do
                         end
                     end
                     S._counter_pending_p2[aname] = { until_t = wend_est + 0.15 }
-                    _ctrace(fmt("  SKIP counter: non-final phase (secondary=%s multi=%s) lethal follow-up pending",
-                        tostring(secondary_hit), tostring(multi_phase)))
                     return
                 end
-                if S._counter_pending_p2[aname] then
-                    S._counter_pending_p2[aname] = nil
-                end
+                S._counter_pending_p2[aname] = nil
             end
-            if guard_future_pending and guard_future_pending(tick()) then
-                _ctrace("  SKIP counter: future guard window pending (phase 2 / multi threat)")
-                return
-            end
+
+            if guard_future_pending and guard_future_pending(tick()) then return end
             _npc_calibrate_attacker(attacker_name)
             if C.parry_visual then flash_parry() end
-            if not C.auto_counter or S.counter_locked then _ctrace("  SKIP C.auto_counter is false"); return end
-            if not S.is_active() then _ctrace("  SKIP instance inactive/unhooked"); return end
-            if not my_char or not alive(my_char) then _ctrace("  SKIP no character / dead"); return end
+            if not C.auto_counter or S.counter_locked then return end
+            if not S.is_active() then return end
+            if not my_char or not alive(my_char) then return end
 
             local now = tick()
-            if now < _counter_next_allowed then
-                _ctrace(fmt("  SKIP next_allowed (%.0fms left)", (_counter_next_allowed - now) * 1000)); return
-            end
-            if (now - _counter_last_event) < 0.05 then _ctrace("  SKIP duplicate event <50ms"); return end
+            if now < _counter_next_allowed then return end
+            if (now - _counter_last_event) < 0.05 then return end
 
-            -- attacker classification: entity lookup first, player-name fallback.
-            -- anyone who is not an actual player is an NPC (AI bandits, horde zombies, summons).
             local attacker_char = nil
             for _, ent in ipairs(S.combat_ents) do
                 if ent.char and ent.char.Name == attacker_name then attacker_char = ent.char; break end
@@ -3942,102 +3675,68 @@ do
                 attacker_player = Players:FindFirstChild(attacker_name)
             end
             local attacker_is_npc = attacker_player == nil
-            -- parry still deflects party/clan/whitelisted attackers, but auto-counter must
-            -- not swing back at them (skip party/clan/whitelist toggles keep their meaning)
-            if attacker_char and (is_party_member(attacker_char) or is_clan_member(attacker_char) or is_whitelisted(attacker_char)) then
-                _ctrace("  SKIP counter: party/clan/whitelisted attacker (parry kept)")
-                return
-            end
+            if attacker_char and not should_react(attacker_char) then return end
+
             local same_debounce = attacker_is_npc and 0.25 or 0.9
             if attacker_name == _counter_last_attacker and (now - _counter_last_attacker_t) < same_debounce then
-                _ctrace(fmt("  SKIP same-attacker debounce %.2fs", same_debounce)); return
+                return
             end
 
-            -- exhaustion / backoff safety (skip for NPCs: they cannot parry our counter)
+            -- exhaustion / backoff safety (NPCs cannot parry our counter)
             if not attacker_is_npc then
                 if C.smart_counter then
                     local my_weapon = get_weapon_name(my_char) or "Katana"
                     local parry_cost = WEAPON_EXH_ON_PARRY[my_weapon] or 22
                     if S.my_exhaustion + parry_cost >= 95 then
                         _counter_stats.skipped_exh += 1
-                        _ctrace(fmt("  SKIP smart exhaustion exh=%.1f + cost=%d >= 95", S.my_exhaustion, parry_cost))
-                        _counter_log(fmt("[vny-dev] SMART SKIP (exh %d + parry_cost %d = %d >= 95) vs %s",
-                            S.my_exhaustion, parry_cost, S.my_exhaustion + parry_cost, tostring(attacker_name)))
                         return
                     end
                     if now < _counter_backoff_until then
                         _counter_stats.skipped_backoff += 1
-                        _ctrace(fmt("  SKIP smart backoff %.1fs left", _counter_backoff_until - now))
-                        _counter_log(fmt("[vny-dev] SMART SKIP (backoff %.1fs left) vs %s",
-                            _counter_backoff_until - now, tostring(attacker_name)))
                         return
                     end
                 else
                     if S.my_exhaustion >= C.counter_exh then
                         _counter_stats.skipped_exh += 1
-                        _ctrace(fmt("  SKIP legacy exhaustion exh=%.1f >= %d", S.my_exhaustion, C.counter_exh))
-                        _counter_log(fmt("[vny-dev] COUNTER SKIP (exhaust %d%% >= %d%%) vs %s",
-                            S.my_exhaustion, C.counter_exh, tostring(attacker_name)))
                         return
                     end
                     if now < _counter_backoff_until then
                         _counter_stats.skipped_backoff += 1
-                        _ctrace(fmt("  SKIP legacy backoff %.1fs left", _counter_backoff_until - now))
-                        _counter_log(fmt("[vny-dev] COUNTER SKIP (backoff %.1fs left) vs %s",
-                            _counter_backoff_until - now, tostring(attacker_name)))
                         return
                     end
                 end
             end
 
-            -- fast_strike: track our own M1 combo order (AttackConfirmed a3 = new CurrentCombo)
-            -- and only swing when the next animation is the fastest one for OUR weapon.
+            -- fast strike: only swing when our next combo animation is the fastest
             if C.fast_strike then
                 local my_weapon = get_weapon_name(my_char) or S.my_weapon
                 local next_idx = S.my_combo_next or 1
                 local allowed
                 if my_weapon == "Pistol" then
-                    allowed = true  -- M1 only ever fires ShotAimed, no combo choice
+                    allowed = true
                 else
                     local fastest_idx = WEAPON_FASTEST_COMBO[my_weapon]
                     allowed = fastest_idx ~= nil and next_idx == fastest_idx
                 end
                 if not allowed then
                     _counter_stats.skipped_combo += 1
-                    _ctrace(fmt("  SKIP fast_strike %s next=%s fastest=%s",
-                        tostring(my_weapon), tostring(next_idx), tostring(WEAPON_FASTEST_COMBO[my_weapon])))
-                    _counter_log(fmt("[vny-dev] COUNTER SKIP (fast strike: %s next C%d needs C%s) vs %s",
-                        tostring(my_weapon), next_idx, tostring(WEAPON_FASTEST_COMBO[my_weapon]), tostring(attacker_name)))
                     return
                 end
             end
 
-            -- smart mode: evaluate every possibility before committing the counter
-            -- (range, facing, attacker state, lock time vs our contact time, incoming
-            -- threats, exhaustion worst case, recent parry history).
-            local smart_plan = nil
             if C.smart_counter and S._smart_plan then
-                smart_plan = S._smart_plan(attacker_name, attacker_char, attacker_is_npc, my_char, now)
-                if not smart_plan.ok then
-                    _counter_stats.skipped_risk = (_counter_stats.skipped_risk or 0) + 1
-                    _ctrace("  SMARTPLAN SKIP: " .. tostring(smart_plan.reason))
-                    _counter_log("[vny-dev] SMART PLAN SKIP (" .. tostring(smart_plan.reason) .. ") vs " .. tostring(attacker_name))
-                    return
-                end
+                local plan = S._smart_plan(attacker_name, attacker_char, attacker_is_npc, my_char, now)
+                if not plan.ok then return end
             end
 
-            -- attack-ready time = max(DEFLECT_ENDLAG deadline, block release + UNBLOCK_ENDLAG_ATTACK)
             local deflect_ready = 0
-            if server_delta and server_delta > -0.25 and server_delta < 1.0 then
-                deflect_ready = server_delta
-            end
+            if server_delta and server_delta > -0.25 and server_delta < 1.0 then deflect_ready = server_delta end
             local block_ready = 0
             if block_release_at and block_release_at > 0 then
                 block_ready = (block_release_at - now_t) + UNBLOCK_ENDLAG_ATTACK
             end
             if _repress_at and _repress_at > 0 and _repress_at > now_t then
-                block_ready = math.max(block_ready,
-                    (_repress_at - now_t) + (_repress_hold or 0) + UNBLOCK_ENDLAG_ATTACK)
+                block_ready = math.max(block_ready, (_repress_at - now_t) + (_repress_hold or 0) + UNBLOCK_ENDLAG_ATTACK)
             end
             local pre = math.max(deflect_ready, block_ready, 0)
             local delay
@@ -4053,51 +3752,19 @@ do
             _counter_next_allowed = now + 0.30
             _counter_fire_time = tick()
             _counter_stats.fired += 1
-
-            _ctrace(fmt("  GO delay=%.0fms (deflect_ready=%.0fms block_ready=%.0fms exh=%.1f npc=%s weapon=%s)",
-                delay * 1000, deflect_ready * 1000, block_ready * 1000, S.my_exhaustion,
-                tostring(attacker_is_npc), tostring(get_weapon_name(my_char))))
-            _counter_log(fmt("[vny-dev] COUNTER GO: d=%.0fms exh=%d%% npc=%s vs %s",
-                delay * 1000, S.my_exhaustion, tostring(attacker_is_npc), tostring(attacker_name)))
-
             _counter_swing(delay, attacker_char, attacker_name, attacker_is_npc)
         end)
-
-        -- noisy all-remote post-parry debug logging: only with debug enabled
-        if C.debug then
-            for _, child in ipairs(cr:GetChildren()) do
-                if child:IsA("RemoteEvent") and child.Name ~= "DeflectSuccess" and
-                   not child.Name:find("Fragment") then
-                    child.OnClientEvent:Connect(function(...)
-                        if tick() - (S.last_p or 0) < 2 then
-                            local args = {...}
-                            local strs = {}
-                            for i, v in ipairs(args) do strs[i] = tostring(v) end
-                            _counter_log(fmt("[vny-dev] post-parry %.1fs: %s(%s)",
-                                tick() - S.last_p, child.Name, table.concat(strs, ", ")))
-                        end
-                    end)
-                end
-            end
-        end
     end)
-    if not ok then
-        _counter_log("[vny-dev] counter setup error: " .. tostring(err))
-        _ctrace("SETUP ERROR: " .. tostring(err))
-    end
 end
 end
 
-
--- lore system (from LoreItemData + LoreZoomConfig dump)
+-- lore system (v5.74 rewrite; data tables from LoreItemData + LoreZoomConfig dump)
 -- 18 collectibles (LoreZoom_Collect) + 10 viewables (LoreZoom_View)
--- server tracks collection via LoreCollectionSync remote (string key array)
 local LORE_DATA, is_lore_collected, lore_display_key, lore_progress
 do
 local LORE_TAG_COLLECT = "LoreZoom_Collect"
 local LORE_TAG_VIEW    = "LoreZoom_View"
 
--- item metadata from LoreItemData module (key = instance Name)
 LORE_DATA = {
     -- collectibles (physical items you pick up)
     Coin_SancPuzzle       = { name = "Rusted Coin",          reward = 50,  kind = "collect" },
@@ -4134,8 +3801,6 @@ local LORE_TOTAL_COLLECT = 18
 local LORE_TOTAL_ALL = 0
 for _ in pairs(LORE_DATA) do LORE_TOTAL_ALL += 1 end
 
--- static waypoints: known positions from dump (shows even when not streamed)
--- key = instance Name or unique ID, value = Vector3
 local LORE_WAYPOINTS = {
     -- viewable documents (confirmed from dump)
     ChurchMaintenanceLog          = Vector3.new(-72, -90, 928),
@@ -4160,8 +3825,6 @@ local LORE_WAYPOINTS = {
     SignetRing                    = Vector3.new(-72, -90, 928),    -- Church shrine (candles area)
 }
 
--- area entrance waypoints (not lore items — navigation aids)
--- these show as yellow markers to guide player to hidden areas
 local ENTRANCE_WAYPOINTS = {
     { name = "Cave (Light Badge)", pos = Vector3.new(-577, 12, 1524),  area = "Lost Cavern", note = "bow at statue inside" },
     { name = "Tunnel Entrance",    pos = Vector3.new(-398, 6, 1356),   area = "Underground" },
@@ -4170,54 +3833,29 @@ local ENTRANCE_WAYPOINTS = {
     { name = "Lab (underground)",  pos = Vector3.new(-256, -160, 769), area = "Underground Lab" },
 }
 
--- request collection state from server
-pcall(function()
-    local RS = game:GetService("ReplicatedStorage")
-    local cr = RS:FindFirstChild("CombatRemotes")
-    if not cr then return end
-    local sync_re = cr:FindFirstChild("LoreCollectionSync")
-    local req_re  = cr:FindFirstChild("RequestLoreCollectionSync")
-    local coll_re = cr:FindFirstChild("LoreCollected")
-    if sync_re then
-        sync_re.OnClientEvent:Connect(function(arr)
-            if type(arr) == "table" then
-                for _, key in ipairs(arr) do
-                    S.lore_collected[key] = true
-                end
-                S.lore_sync_done = true
-                local n = 0; for _ in pairs(S.lore_collected) do n += 1 end
-                dbg(fmt("lore: server synced %d collected", n))
-            end
-        end)
-    end
-    if coll_re then
-        coll_re.OnClientEvent:Connect(function(key, reward)
-            S.lore_collected[key] = true
-            local n = 0; for _ in pairs(S.lore_collected) do n += 1 end
-            dbg(fmt("lore: collected '%s' (+%d) - %d total", tostring(key), reward or 0, n))
-        end)
-    end
-    if req_re then
-        req_re:FireServer()
-        dbg("lore: requested collection sync from server")
-    end
-end)
+local LORE_ENTRANCE_TAGS = {
+    { tag = "Sewer_Entrance",      name = "Sewer Manhole",  area = "Sewer" },
+    { tag = "Cave_Entrance",       name = "Cave Entrance",  area = "Lost Cavern" },
+    { tag = "Tunnel_Entrance",     name = "Tunnel Entrance", area = "Underground" },
+    { tag = "Church_EntranceDest", name = "Church Entry",  area = "ForgottenChurch" },
+    { tag = "Training_Entrance",   name = "Training Hall",  area = "Training" },
+}
 
--- check if lore key is collected/viewed
 function is_lore_collected(key)
     if S.lore_collected[key] then return true end
-    local ok_a, attr = pcall(function() return LP:GetAttribute("Lore_" .. key) end)
-    if ok_a and attr == true then S.lore_collected[key] = true; return true end
+    local ok, attr = pcall(function() return LP:GetAttribute("Lore_" .. tostring(key)) end)
+    if ok and attr == true then
+        S.lore_collected[key] = true
+        return true
+    end
     return false
 end
 
--- get display name for lore key
 function lore_display_key(key)
     local d = LORE_DATA[key]
     return d and d.name or key
 end
 
--- collected/total counts (collectibles only)
 function lore_progress()
     local n = 0
     for key in pairs(S.lore_collected) do
@@ -4227,24 +3865,29 @@ function lore_progress()
     return n, LORE_TOTAL_COLLECT
 end
 
--- rescan all lore items (both tags + folder path + DescendantAdded)
--- S.lore_items[inst] = key (string) for live instances
--- S.lore_positions[key] = { pos = Vector3, inst = Instance|nil, kind = "collect"|"view" }
+local function lore_part_pos(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    local ok, p = pcall(function()
+        if inst:IsA("Model") then
+            local pp = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
+            return pp and pp.Position
+        end
+        local pp = inst:FindFirstChildWhichIsA("BasePart", true)
+        return pp and pp.Position
+    end)
+    return ok and p or nil
+end
+
 local function register_lore_inst(inst, key)
     if not is_alive(inst) then return end
     S.lore_items[inst] = key
-    local pos
-    if inst:IsA("BasePart") then
-        pos = inst.Position
-    elseif inst:IsA("Model") then
-        local pp = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
-        if pp then pos = pp.Position end
-    end
+    local pos = lore_part_pos(inst)
     if pos then
         local existing = S.lore_positions[key]
         if existing then
             existing.inst = inst
-            existing.pos = pos  -- update with live position
+            existing.pos = pos
         else
             local d = LORE_DATA[key]
             S.lore_positions[key] = { pos = pos, inst = inst, kind = d and d.kind or "collect" }
@@ -4253,22 +3896,21 @@ local function register_lore_inst(inst, key)
 end
 
 local function rescan_lore()
-    -- lightweight: only CollectionService tag scan (O(n) where n = tagged items, not all descendants)
-    for _, tag in ipairs({LORE_TAG_COLLECT, LORE_TAG_VIEW}) do
+    for _, tag in ipairs({ LORE_TAG_COLLECT, LORE_TAG_VIEW }) do
         local ok, tagged = pcall(CS.GetTagged, CS, tag)
-        if ok then
-            for _, f in ipairs(tagged) do
-                if is_alive(f) and not S.lore_items[f] then
-                    register_lore_inst(f, f.Name)
+        if ok and type(tagged) == "table" then
+            for _, inst in ipairs(tagged) do
+                if is_alive(inst) and not S.lore_items[inst] then
+                    register_lore_inst(inst, inst.Name)
                 end
             end
         end
     end
-    -- scan ONLY Workspace.Map.Lore direct children (small set, not all Map descendants)
     pcall(function()
-        local lore_folder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Lore")
-        if lore_folder then
-            for _, obj in ipairs(lore_folder:GetChildren()) do
+        local map = workspace:FindFirstChild("Map")
+        local folder = map and map:FindFirstChild("Lore")
+        if folder then
+            for _, obj in ipairs(folder:GetChildren()) do
                 if not S.lore_items[obj] and (obj:FindFirstChildOfClass("Highlight") or LORE_DATA[obj.Name]) then
                     register_lore_inst(obj, obj.Name)
                 end
@@ -4277,14 +3919,39 @@ local function rescan_lore()
     end)
 end
 
--- init waypoints from static table (for items that might not be streamed)
+-- remote collection state
+pcall(function()
+    local rs = game:GetService("ReplicatedStorage")
+    local cr = rs:FindFirstChild("CombatRemotes")
+    if not cr then return end
+    local sync_ev = cr:FindFirstChild("LoreCollectionSync")
+    local req_ev = cr:FindFirstChild("RequestLoreCollectionSync")
+    local coll_ev = cr:FindFirstChild("LoreCollected")
+    if sync_ev then
+        S.conns.lore_sync = sync_ev.OnClientEvent:Connect(function(arr)
+            if type(arr) == "table" then
+                for _, key in ipairs(arr) do S.lore_collected[key] = true end
+                S.lore_sync_done = true
+            end
+        end)
+    end
+    if coll_ev then
+        S.conns.lore_collected = coll_ev.OnClientEvent:Connect(function(key)
+            if key ~= nil then S.lore_collected[key] = true end
+        end)
+    end
+    if req_ev and req_ev.FireServer then
+        pcall(function() req_ev:FireServer() end)
+    end
+end)
+
+-- static waypoints (shown even when the instance is not streamed)
 for key, pos in pairs(LORE_WAYPOINTS) do
     if not S.lore_positions[key] then
         local d = LORE_DATA[key]
         S.lore_positions[key] = { pos = pos, inst = nil, kind = d and d.kind or "collect" }
     end
 end
--- init entrance waypoints (navigation aids, not collectible)
 for i, ent in ipairs(ENTRANCE_WAYPOINTS) do
     local key = "_entrance_" .. i
     if not S.lore_positions[key] then
@@ -4292,30 +3959,15 @@ for i, ent in ipairs(ENTRANCE_WAYPOINTS) do
     end
 end
 
--- runtime entrance discovery: find tagged entrances (Sewer manholes, etc.)
-local ENTRANCE_TAGS = {
-    { tag = "Sewer_Entrance",    name = "Sewer Manhole",    area = "Sewer" },
-    { tag = "Cave_Entrance",     name = "Cave Entrance",    area = "Lost Cavern" },
-    { tag = "Tunnel_Entrance",   name = "Tunnel Entrance",  area = "Underground" },
-    { tag = "Church_EntranceDest", name = "Church Entry",   area = "ForgottenChurch" },
-    { tag = "Training_Entrance", name = "Training Hall",    area = "Training" },
-}
-local _entrance_idx = #ENTRANCE_WAYPOINTS
 local function discover_entrances()
-    for _, et in ipairs(ENTRANCE_TAGS) do
+    for _, et in ipairs(LORE_ENTRANCE_TAGS) do
         local ok, tagged = pcall(CS.GetTagged, CS, et.tag)
-        if ok then
+        if ok and type(tagged) == "table" then
             for _, inst in ipairs(tagged) do
                 local ikey = "_edyn_" .. et.tag .. "_" .. tostring(inst)
                 if not S.lore_positions[ikey] then
-                    local pos
-                    if inst:IsA("BasePart") then pos = inst.Position
-                    elseif inst:IsA("Model") then
-                        local pp = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
-                        if pp then pos = pp.Position end
-                    end
+                    local pos = lore_part_pos(inst)
                     if pos then
-                        -- dedup: skip if within 15 studs of an existing entrance
                         local dupe = false
                         for _, ex in pairs(S.lore_positions) do
                             if ex.kind == "entrance" and ex.pos and (ex.pos - pos).Magnitude < 15 then
@@ -4323,12 +3975,7 @@ local function discover_entrances()
                             end
                         end
                         if not dupe then
-                            _entrance_idx += 1
-                            S.lore_positions[ikey] = {
-                                pos = pos, inst = inst, kind = "entrance",
-                                ename = et.name, earea = et.area,
-                            }
-                            dbg(fmt("entrance discovered: %s at %.0f,%.0f,%.0f", et.name, pos.X, pos.Y, pos.Z))
+                            S.lore_positions[ikey] = { pos = pos, inst = inst, kind = "entrance", ename = et.name, earea = et.area }
                         end
                     end
                 end
@@ -4340,54 +3987,34 @@ pcall(discover_entrances)
 
 pcall(function()
     rescan_lore()
-    -- watch both tags for new items
-    for _, tag in ipairs({LORE_TAG_COLLECT, LORE_TAG_VIEW}) do
+    for _, tag in ipairs({ LORE_TAG_COLLECT, LORE_TAG_VIEW }) do
         CS:GetInstanceAddedSignal(tag):Connect(function(i)
-            if is_alive(i) then
-                register_lore_inst(i, i.Name)
-                dbg("lore added: " .. i:GetFullName())
-            end
+            if is_alive(i) then register_lore_inst(i, i.Name) end
         end)
         CS:GetInstanceRemovedSignal(tag):Connect(function(i)
             S.lore_items[i] = nil
-            dbg("lore removed (tag): " .. tostring(i))
         end)
     end
-    -- watch for new lore instances via streaming
-    -- lightweight: only react to Highlight additions and LORE_DATA name matches
     workspace.DescendantAdded:Connect(function(inst)
-        -- Highlight added → parent might be a lore item
         if inst:IsA("Highlight") then
             local parent = inst.Parent
-            if parent and not S.lore_items[parent] then
-                if LORE_DATA[parent.Name] or CS:HasTag(parent, LORE_TAG_COLLECT) or CS:HasTag(parent, LORE_TAG_VIEW) then
-                    register_lore_inst(parent, parent.Name)
-                    dbg("lore highlight: " .. parent.Name)
-                end
+            if parent and not S.lore_items[parent] and (LORE_DATA[parent.Name] or CS:HasTag(parent, LORE_TAG_COLLECT) or CS:HasTag(parent, LORE_TAG_VIEW)) then
+                register_lore_inst(parent, parent.Name)
             end
             return
         end
-        -- instance name matches LORE_DATA
-        if not LORE_DATA[inst.Name] then return end
-        if S.lore_items[inst] then return end
-        if CS:HasTag(inst, LORE_TAG_COLLECT) or CS:HasTag(inst, LORE_TAG_VIEW) then
+        if LORE_DATA[inst.Name] and not S.lore_items[inst]
+            and (CS:HasTag(inst, LORE_TAG_COLLECT) or CS:HasTag(inst, LORE_TAG_VIEW)) then
             register_lore_inst(inst, inst.Name)
-            dbg("lore tagged: " .. inst.Name)
         end
     end)
-    local n_collect = 0; for _, t in ipairs(CS:GetTagged(LORE_TAG_COLLECT)) do n_collect += 1 end
-    local n_view = 0; for _, t in ipairs(CS:GetTagged(LORE_TAG_VIEW)) do n_view += 1 end
-    local n_wp = 0; for _ in pairs(S.lore_positions) do n_wp += 1 end
-    dbg(fmt("lore: %d collect + %d view tagged, %d waypoints", n_collect, n_view, n_wp))
 end)
 
--- periodic lore re-scan: tags + folder + deep Map search + entrance discovery
 task.spawn(function()
     task.wait(6)
     while S.running do
         rescan_lore()
         pcall(discover_entrances)
-        -- cleanup dead instances
         for inst, key in pairs(S.lore_items) do
             if not is_alive(inst) then
                 S.lore_items[inst] = nil
@@ -4395,14 +4022,12 @@ task.spawn(function()
                 if wp then wp.inst = nil end
             end
         end
-        task.wait(15)  -- 15s interval (was 8s — lighter on performance)
+        task.wait(15)
     end
 end)
 end
 
--- weapon detection (from dump: character child Model named "*Rig")
--- KatanaRig = Katana, NaginataRig = Naginata
--- also @WeaponDrawn attribute = true/false
+-- weapon detection (character child Model named "*Rig"; @WeaponDrawn attribute)
 function get_weapon_name(char)
     if not char then return nil end
     local now = tick()
@@ -4424,76 +4049,57 @@ function get_weapon_name(char)
     return nil
 end
 
--- check if weapon is drawn (from @WeaponDrawn attribute)
 local function is_weapon_drawn(char)
     if not char then return false end
     local ok, val = pcall(char.GetAttribute, char, "WeaponDrawn")
     return ok and val == true
 end
 
---[[ auto pickup — DISABLED: game has 0 ProximityPrompts, uses different collection system
-local fire_prompt
-pcall(function()
-    if typeof(fireproximityprompt) == "function" then fire_prompt = fireproximityprompt
-    elseif typeof(fireprompt) == "function" then fire_prompt = fireprompt end
-end)
-]]
-
------------- combat engine (arena-aware, multi-threat) ------------
-local function should_react(char)
-    -- Outside Pit: honor skip_party / skip_clan toggles + whitelist.
-    -- During an active Pit fight: they are all opponents and always guardable.
-    if is_party_member(char) or is_clan_member(char) or is_whitelisted(char) then
-        return false
-    end
-    return true
-end
-
--- key cache: avoids string concat per track per frame (ek.."|"..id → cached string)
-local _key_cache = {}
------------- smart counter decision engine v2 (full-possibility check) ------------
+------------ combat engine (arena-aware, multi-threat) - v5.74 rewrite ------------
+-- Smart counter decision engine (weapon reach, exhaustion worst case, attacker
+-- state, other incoming threats, parry history, busy windows).
 do
     local CLASH_IDS = {
-        ["rbxassetid://117231732378688"] = true, -- Katana Clash
-        ["rbxassetid://99921111568749"] = true,  -- Naginata Clash
-        ["rbxassetid://120290689231168"] = true, -- Pistol Clash
+        ["rbxassetid://117231732378688"] = true,
+        ["rbxassetid://99921111568749"] = true,
+        ["rbxassetid://120290689231168"] = true,
     }
     local STUN_IDS = {
-        ["rbxassetid://102259327939475"] = true, -- GuardBreakStunCombat
-        ["rbxassetid://108161244568043"] = true, -- Naginata GuardBreakStunExhaustion
-        ["rbxassetid://132004916684201"] = true, -- Katana GuardBreakStunExhaustion
-        ["rbxassetid://92326148265035"] = true,  -- Naginata GuardBreakStunCombat
-        ["rbxassetid://121832169938358"] = true, -- Pistol GuardBreakStun
+        ["rbxassetid://102259327939475"] = true,
+        ["rbxassetid://108161244568043"] = true,
+        ["rbxassetid://132004916684201"] = true,
+        ["rbxassetid://92326148265035"] = true,
+        ["rbxassetid://121832169938358"] = true,
     }
     local BLOCK_IDS = {
-        ["rbxassetid://87085232234816"] = true,  -- Katana Block
-        ["rbxassetid://78914373953800"] = true,  -- Naginata Block
-        ["rbxassetid://88853390774918"] = true,  -- Pistol Block
+        ["rbxassetid://87085232234816"] = true,
+        ["rbxassetid://78914373953800"] = true,
+        ["rbxassetid://88853390774918"] = true,
     }
     local DODGE_IDS = {
-        ["rbxassetid://120920193141561"] = true, -- Naginata DodgeRight
-        ["rbxassetid://122190642580381"] = true, -- Naginata DodgeBack
-        ["rbxassetid://124922382801957"] = true, -- Katana DodgeBack
-        ["rbxassetid://126473800684261"] = true, -- Naginata DodgeLeft
-        ["rbxassetid://127984225077746"] = true, -- Katana DodgeLeft
-        ["rbxassetid://135685090911196"] = true, -- Naginata DodgeForward
-        ["rbxassetid://135716418208995"] = true, -- Katana SheathedRollForward
-        ["rbxassetid://135801963397777"] = true, -- Katana DodgeRight
-        ["rbxassetid://72269977485648"] = true,  -- Naginata SheathedRollForward
-        ["rbxassetid://90135887696057"] = true,  -- Katana DodgeForward
-        ["rbxassetid://104703493680529"] = true, -- Pistol DodgeForward
-        ["rbxassetid://123592940038517"] = true, -- Pistol DodgeBack
-        ["rbxassetid://86963674351448"] = true,  -- Pistol DodgeLeft
-        ["rbxassetid://92927020871867"] = true,  -- Pistol DodgeRight
-        ["rbxassetid://82938946703192"] = true,  -- Pistol SheathedRollForward
+        ["rbxassetid://120920193141561"] = true,
+        ["rbxassetid://122190642580381"] = true,
+        ["rbxassetid://124922382801957"] = true,
+        ["rbxassetid://126473800684261"] = true,
+        ["rbxassetid://127984225077746"] = true,
+        ["rbxassetid://135685090911196"] = true,
+        ["rbxassetid://135716418208995"] = true,
+        ["rbxassetid://135801963397777"] = true,
+        ["rbxassetid://72269977485648"] = true,
+        ["rbxassetid://90135887696057"] = true,
+        ["rbxassetid://104703493680529"] = true,
+        ["rbxassetid://123592940038517"] = true,
+        ["rbxassetid://86963674351448"] = true,
+        ["rbxassetid://92927020871867"] = true,
+        ["rbxassetid://82938946703192"] = true,
     }
     local SMART_HIT_TIME = { Katana = 0.55, Naginata = 0.517, Pistol = 0.50 }
-    local SMART_SWING_COST = 2      -- CombatConfig.SWING_EXHAUSTION_BASE
-    local SMART_ACTION_LATENCY = 0.10 -- press -> attack animation starts (measured ~100ms)
+    local SMART_SWING_COST = 2
+    local SMART_ACTION_LATENCY = 0.10
     S._counter_hist = S._counter_hist or {}
     S._counter_busy = S._counter_busy or {}
 
-    local function sc_tracks(ch)
+    local function playing_tracks(ch)
         local a = get_anim and get_anim(ch)
         if not a then return nil end
         local ok, trs = pcall(a.GetPlayingAnimationTracks, a)
@@ -4501,7 +4107,7 @@ do
         return nil
     end
 
-    local function sc_remaining(tr)
+    local function track_remaining(tr)
         if not tr then return 0 end
         local ok1, len = pcall(function() return tr.Length end)
         local ok2, tp = pcall(function() return tr.TimePosition end)
@@ -4510,32 +4116,26 @@ do
         len = tonumber(len) or 0
         tp = tonumber(tp) or 0
         local sp = (ok3 and type(spd) == "number" and spd > 0.1) and spd or 1
-        local rem = (len - tp) / sp
-        if rem < 0 then rem = 0 end
-        return rem
+        return math.max(0, (len - tp) / sp)
     end
 
-    local function sc_analyze(ch, now, want_threats)
+    local function analyze_char(ch, now, want_threats)
         local out = { busy_until = 0, blocking = false, dodging = false, threat_in = nil, fresh_attack = false, attack_in = nil }
-        local trs = sc_tracks(ch)
+        local trs = playing_tracks(ch)
         if not trs then return out end
         for _, tr in ipairs(trs) do
             local id = tr.Animation and tr.Animation.AnimationId
             if id and id ~= "" then
                 if CLASH_IDS[id] then
-                    local rem = sc_remaining(tr)
-                    if rem > 0.02 then
-                        local bu = now + rem + 0.03
-                        if bu > out.busy_until then out.busy_until = bu end
-                    end
+                    local rem = track_remaining(tr)
+                    if rem > 0.02 then out.busy_until = math.max(out.busy_until, now + rem + 0.03) end
                 elseif STUN_IDS[id] then
-                    local rem = math.max(sc_remaining(tr), 0.40)
-                    local bu = now + rem + 0.03
-                    if bu > out.busy_until then out.busy_until = bu end
+                    local rem = math.max(track_remaining(tr), 0.40)
+                    out.busy_until = math.max(out.busy_until, now + rem + 0.03)
                 elseif BLOCK_IDS[id] then
                     out.blocking = true
                 elseif DODGE_IDS[id] then
-                    if sc_remaining(tr) > 0.03 then out.dodging = true end
+                    if track_remaining(tr) > 0.03 then out.dodging = true end
                 else
                     local atk = ATTACKS[id]
                     if atk then
@@ -4560,7 +4160,7 @@ do
         return out
     end
 
-    local function sc_resolve(name, ch)
+    local function resolve_char(name, ch)
         if ch and ch.Parent then return ch end
         if type(name) ~= "string" then return nil end
         local horde = workspace:FindFirstChild("HordeZombies")
@@ -4569,7 +4169,7 @@ do
         return workspace:FindFirstChild(name)
     end
 
-    local function sc_list(name, ch)
+    local function list_char(name, ch)
         if ch and ch.Parent then return ch end
         if type(name) ~= "string" then return nil end
         local plr = Players:FindFirstChild(name)
@@ -4577,7 +4177,7 @@ do
         return nil
     end
 
-    local function sc_other_threat(attacker_name, my_char, now, window_s)
+    local function other_threat(attacker_name, my_char, now, window_s)
         local me = hrp(my_char)
         if not me then return nil end
         for _, ent in ipairs(S.combat_ents or {}) do
@@ -4585,24 +4185,22 @@ do
             if ch and ch ~= my_char and ch.Name ~= attacker_name and should_react(ch) then
                 local er = hrp(ch)
                 if er and (er.Position - me.Position).Magnitude <= 15 then
-                    local st = sc_analyze(ch, now, true)
-                    if st.threat_in and st.threat_in <= window_s then
-                        return st.threat_in, ch
-                    end
+                    local st = analyze_char(ch, now, true)
+                    if st.threat_in and st.threat_in <= window_s then return st.threat_in, ch end
                 end
             end
         end
         return nil
     end
 
-    local function sc_hit_time(weapon, dist)
+    local function hit_time_for(weapon, dist)
         if weapon == "Pistol" then
             return (SMART_HIT_TIME[weapon] or 0.5) + (dist or 0) / PISTOL_PROJ_SPEED
         end
         return SMART_HIT_TIME[weapon] or 0.55
     end
 
-    local function sc_hist(name)
+    local function history_for(name)
         local h = S._counter_hist[name]
         if not h then
             h = { attempts = 0, parried = 0, last_parry = 0, last = 0 }
@@ -4611,7 +4209,7 @@ do
         return h
     end
 
-    local function sc_check(attacker_name, attacker_char, attacker_is_npc, my_char, now, stage)
+    local function evaluate(attacker_name, attacker_char, attacker_is_npc, my_char, now, stage)
         if not my_char or not alive(my_char) then return false, "no_char" end
         local my_root = hrp(my_char)
         if not my_root then return false, "no_root" end
@@ -4619,7 +4217,7 @@ do
         local my_weapon = get_weapon_name(my_char)
         if not my_weapon or my_weapon == "?" then my_weapon = S.my_weapon end
         if not my_weapon or my_weapon == "?" then return false, "no_weapon" end
-        local ch = sc_list(attacker_name, attacker_char) or sc_resolve(attacker_name, attacker_char)
+        local ch = list_char(attacker_name, attacker_char) or resolve_char(attacker_name, attacker_char)
         if not ch or not ch.Parent then return false, "no_attacker" end
         local ah = ch:FindFirstChildOfClass("Humanoid")
         if not ah or ah.Health <= 0 then return false, "attacker_dead" end
@@ -4636,29 +4234,23 @@ do
             local dot = d > 0.01 and ((look.X * dx + look.Z * dz) / d) or 0
             if dot < 0.45 then return false, "not_facing" end
         end
-        local ast = sc_analyze(ch, now, false)
+        local ast = analyze_char(ch, now, false)
         if ast.blocking then return false, "attacker_blocking" end
         if ast.dodging then return false, "attacker_dodging" end
-        if ast.fresh_attack and ast.attack_in and ast.attack_in < 0.70 then
-            return false, "attacker_attacking"
-        end
-        local hit_t = sc_hit_time(my_weapon, dist)
+        if ast.fresh_attack and ast.attack_in and ast.attack_in < 0.70 then return false, "attacker_attacking" end
+        local hit_t = hit_time_for(my_weapon, dist)
         local contact_in = hit_t + SMART_ACTION_LATENCY + 0.02
         local vulnerable_s = hit_t + SMART_ACTION_LATENCY + 0.30
-        local due = sc_other_threat(attacker_name, my_char, now, vulnerable_s)
-        if due then return false, "incoming_threat" end
-        if guard_future_pending and guard_future_pending(now) then
-            return false, "pending_guard"
-        end
-        local bkey = attacker_name or "?"
-        local stored = S._counter_busy[bkey] or 0
+        if other_threat(attacker_name, my_char, now, vulnerable_s) then return false, "incoming_threat" end
+        if guard_future_pending and guard_future_pending(now) then return false, "pending_guard" end
+        local key = attacker_name or "?"
+        local stored = S._counter_busy[key] or 0
         if stage == "plan" then
-            -- minimum DEFLECTED_ANIMATION_LOCK_DURATION even before the reaction shows
-            S._counter_busy[bkey] = math.max(stored, ast.busy_until, now + 0.30)
+            S._counter_busy[key] = math.max(stored, ast.busy_until, now + 0.30)
         elseif ast.busy_until > stored then
-            S._counter_busy[bkey] = ast.busy_until
+            S._counter_busy[key] = ast.busy_until
         end
-        local busy_until = math.max(S._counter_busy[bkey] or 0, ast.busy_until)
+        local busy_until = math.max(S._counter_busy[key] or 0, ast.busy_until)
         local contact_at = now + contact_in
         local free_gap = contact_at - busy_until
         local safe_punish = free_gap <= 0.02
@@ -4666,9 +4258,10 @@ do
         local parry_cost = attacker_is_npc and 0 or (WEAPON_EXH_ON_PARRY[my_weapon] or 22)
         if exh + SMART_SWING_COST >= 97 then return false, "self_exhaustion" end
         if not safe_punish and not attacker_is_npc then
-            local h = sc_hist(attacker_name or "?")
+            local h = history_for(attacker_name or "?")
             if h.last > 0 and (now - h.last) > 15 then
-                h.attempts = 0; h.parried = 0
+                h.attempts = 0
+                h.parried = 0
             end
             local recent_parry = h.last_parry > 0 and (now - h.last_parry) <= 10
             local rate = h.attempts > 0 and (h.parried / h.attempts) or 0
@@ -4683,33 +4276,30 @@ do
     end
 
     S._smart_plan = function(attacker_name, attacker_char, attacker_is_npc, my_char, now)
-        local ok, why = sc_check(attacker_name, attacker_char, attacker_is_npc, my_char, now, "plan")
-        if not ok then return { ok = false, reason = why } end
-        return { ok = true, reason = nil }
+        local ok, why = evaluate(attacker_name, attacker_char, attacker_is_npc, my_char, now, "plan")
+        return { ok = ok, reason = why }
     end
-
     S._smart_counter_gate = function(attacker_name, attacker_char, attacker_is_npc, fire_id)
         if not C.smart_counter then return true end
         if _counter_fire_time ~= fire_id then return false, "window_closed" end
-        return sc_check(attacker_name, attacker_char, attacker_is_npc, LP.Character, tick(), "gate")
+        return evaluate(attacker_name, attacker_char, attacker_is_npc, LP.Character, tick(), "gate")
     end
-
     S._smart_note_attempt = function(attacker_name)
         if type(attacker_name) ~= "string" then return end
-        local h = sc_hist(attacker_name)
+        local h = history_for(attacker_name)
         h.attempts += 1
         h.last = tick()
     end
-
     S._smart_note_parried = function(attacker_name)
         if type(attacker_name) ~= "string" then return end
-        local h = sc_hist(attacker_name)
+        local h = history_for(attacker_name)
         h.parried += 1
         h.last = tick()
         h.last_parry = tick()
     end
 end
 
+local _key_cache = {}
 local function get_track_key(ek, id)
     local sub = _key_cache[ek]
     if not sub then sub = {}; _key_cache[ek] = sub end
@@ -4718,38 +4308,35 @@ local function get_track_key(ek, id)
     return k
 end
 
+local function _reset_guard_for_respawn()
+    force_release_block()
+    pcall(function()
+        if G.ic and type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
+            and type(G.ic.SetBlockHeld) == "function" then
+            G.ic.SetBlockHeld(false)
+        end
+    end)
+    pcall(function()
+        if VIM then VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end
+    end)
+    G.path = nil; G.ic_owned = false; G.path_used = nil; G.path_start = 1
+    G.fail_path = nil; G.fail_path_streak = 0; G.press_fail_streak = 0
+    G.wc_bad_until = 0; G.press_unconfirmed_since = 0; G.hit_until = 0
+    G.tap_release_at = 0; G.tap_key = nil
+    G.reblock_release_at = 0; G.reblock_press_at = 0
+    G.input_fail_at = 0; G.input_ok_at = 0
+    G.unsheathe_try = 0
+    S.tracking = {}
+end
+
 local function combat_tick()
     if not S.is_active() then S.running = false; return end
     local me = LP.Character
-    -- respawn / character swap: reset synthetic input + guard state so a new character
-    -- never inherits a stale path, held flag, hitstun timer or pending demands
     if me and S._guard_char ~= me then
-        if S._guard_char ~= nil then
-            force_release_block()
-            pcall(function()
-                if G.ic then
-                    if type(G.ic.IsBlockHeld) == "function" and G.ic.IsBlockHeld() == true
-                        and type(G.ic.SetBlockHeld) == "function" then
-                        G.ic.SetBlockHeld(false)
-                    end
-                end
-            end)
-            pcall(function()
-                if VIM then VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end
-            end)
-            G.path = nil; G.ic_owned = false; G.path_used = nil; G.path_start = 1
-            G.fail_path = nil; G.fail_path_streak = 0; G.press_fail_streak = 0
-            G.wc_bad_until = 0; G.press_unconfirmed_since = 0; G.hit_until = 0
-            G.tap_release_at = 0; G.tap_key = nil
-            G.reblock_release_at = 0; G.reblock_press_at = 0
-            G.input_fail_at = 0; G.input_ok_at = 0
-            G.unsheathe_try = 0
-            S.tracking = {}
-        end
+        if S._guard_char ~= nil then _reset_guard_for_respawn() end
         S._guard_char = me
     end
     if not me or not alive(me) then
-        -- release block if held when dead/no character
         if G.down then force_release_block() end
         return
     end
@@ -4758,7 +4345,7 @@ local function combat_tick()
     local mp = mr.Position
     local now = tick()
 
-    -- learn NPC/zombie hit timing: an HP drop while an NPC swing is playing marks the impact clip time
+    -- learn NPC/zombie impact clip time from an HP drop while their swing plays
     local mh = me:FindFirstChildOfClass("Humanoid")
     if mh then
         local hp = mh.Health
@@ -4790,40 +4377,27 @@ local function combat_tick()
                 if ps >= pk then
                     pk = ps
                 elseif ps < prev - 0.004 then
-                    -- ping fell: the spike is over; collapse the buffer to at most 20ms
                     pk = math.min(pk, ps + 0.020)
                     if pk < ps then pk = ps end
                 else
                     pk = math.max(ps, pk - 0.020)
                 end
                 S._ping_prev_s = ps
-                S._ping_s = ps          -- current RTT sample (deflect window model)
-                S._ping_peak_s = pk     -- short-lived peak: no late press on a spike
-                S._ping_lead_s = pk     -- press lead uses the peak (collapses when ping falls)
+                S._ping_s = ps
+                S._ping_peak_s = pk
+                S._ping_lead_s = pk
             end
         end)
     end
     refresh_combat()
-    detect_arena_gui()  -- always runs regardless of parry/dodge state
-
-    -- heartbeat block manager: handles release timing + repress + safety
-    S._hostile_near_guard = false
-    S._hostile_near_guard_at = now
-    S._guard_attack_active = nil
-    S._face_focus = nil
-    guard_tick(now)
+    detect_arena_gui()
+    heartbeat_block_tick(now)
 
     local parry_ok = C.parry_on and not S.pvp_safe
     if not parry_ok and not C.dodge_on then return end
 
-    -- cache sheathed state once per frame (not per entity); reactive parry draw is
-    -- forced even when auto_unsheathe is off (block is impossible while sheathed)
     local sheathed_this_frame = is_weapon_sheathed() or false
 
-    -- auto unsheathe is reactive only: drawn on an actual incoming reachable attack
-    -- (combat_parry_block.lua / guard_tick), never just because someone is nearby.
-
-    -- detect our own weapon + draw state (for matchup overlay and combo order reset)
     if S.fn % 6 == 0 then
         local w = get_weapon_name(LP.Character)
         if w and w ~= S.my_weapon then
@@ -4835,96 +4409,54 @@ local function combat_tick()
         S._was_drawn = drawn
     end
 
-    -- PIT: never skip the combat loop during spectating/ambiguous pit detection;
-    -- the threat gate already filters what actually reaches us.
-
-    -- pistol windup processing: remote-based timing (more reliable than anim detection)
-    -- PistolShotWindup fires at start of enemy aim, 0.38-0.60s BEFORE shot
-    -- timing formula: press block at impact_time - deflect_center
-    --   impact_time = hitStart_min - net_delay + dist/proj_speed (from our receive time)
-    --   deflect_center = DEFLECT_WINDOW / 2 = 0.09
-    --   net_delay estimate = 0.08s (one-way server→client)
+    -- pistol remote windups (PistolShotWindup fires ~0.38-0.60s before the shot)
     if parry_ok then
         for char, wu in pairs(S.pistol_windups) do
             if wu.parried then continue end
             local elapsed = now - wu.time
-            -- expire old windups (standoff can hold up to 0.9s + travel)
-            if elapsed > 1.5 then
-                S.pistol_windups[char] = nil
-                continue
-            end
+            if elapsed > 1.5 then S.pistol_windups[char] = nil; continue end
             local er_char = char
-            if not er_char or not er_char.Parent then
-                S.pistol_windups[char] = nil
-                continue
-            end
+            if not er_char or not er_char.Parent then S.pistol_windups[char] = nil; continue end
             local er = er_char:FindFirstChild("HumanoidRootPart")
             if not er then continue end
             local dist = (mp - er.Position).Magnitude
-            if dist > 20 then continue end
-            -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
-            -- standoff windups handled by PistolShotRelease hook, skip here
-            if wu.standoff then continue end
-            -- distance-based trigger: center deflect window on estimated bullet impact
-            -- per-shot hitStart from AnimationTimingCache (speed 1), net_comp ~0.08:
-            --   PointBlank 0.383 | Cone 0.417 | Aimed 0.500
-            local wkind = wu.kind
+            if dist > 20 or wu.standoff then continue end
             local windup
-            if wkind == "Aimed" then windup = 0.500
-            elseif wkind == "Cone" or wkind == "ConeLeft" or wkind == "ConeRight" then windup = 0.4167
+            if wu.kind == "Aimed" then windup = 0.500
+            elseif wu.kind == "Cone" or wu.kind == "ConeLeft" or wu.kind == "ConeRight" then windup = 0.4167
             else windup = 0.3833 end
             local travel = dist / PISTOL_PROJ_SPEED
-            local fire_at = (windup - 0.08) + travel  -- when bullet impacts (from receive time)
-            local trigger_time = fire_at - 0.09  -- center deflect on impact
-            -- v7322 ShotFeintEnd: feintable shots stay uncommitted until Windup - 0.18s
-            -- (PointBlank/Cone); Aimed is not feintable. Never press before that cutoff.
-            if wkind ~= "Aimed" then
+            local fire_at = (windup - 0.08) + travel
+            local trigger_time = fire_at - 0.09
+            if wu.kind ~= "Aimed" then
                 trigger_time = math.max(trigger_time, (windup - (S.feint_commit_lead or 0.18) - 0.08) + 0.005)
             end
-            if elapsed < trigger_time then continue end
-            if (now - S.last_p) < 0.10 then continue end  -- tighter cooldown for pistol
-            if C.face_enemy then
-                local tta = math.max(0, fire_at - elapsed)
-                S._face_focus = { er = er, t = tta, snap = C.instant_face or tta <= FACE_SNAP_WINDOW }
-            end
+            if elapsed < trigger_time or (now - S.last_p) < 0.10 then continue end
+            smooth_face(mr, er)
             wu.parried = true
             S.last_p = now
             S.parries += 1
             if sheathed_this_frame then press_unsheathe(true) end
             guard_request_now(wu.time + fire_at + 0.12, "pistol_windup")
-            dbg(fmt("PISTOL WINDUP d=%.0f e=%.3f trig=%.3f", dist, elapsed, trigger_time))
         end
     end
 
     for _, ent in ipairs(S.combat_ents) do
         local er = hrp(ent.char)
         if not er or mag(mp, er.Position) > C.scan_range then continue end
-
-        -- [v5.66] parry always defends (party/clan/whitelist skip applies to counter only)
-
         local a = ent.anim
         if not a or not a.Parent then continue end
-        local ok, tracks = pcall(a.GetPlayingAnimationTracks, a)
-        if not ok then continue end
-
+        local ok_tracks, tracks = pcall(a.GetPlayingAnimationTracks, a)
+        if not ok_tracks or type(tracks) ~= "table" then continue end
         local ek = ent.key
-
-        -- per-entity distance + approach velocity
         local ent_dist = mag(mp, er.Position)
         local closing_speed = update_approach(ek, ent_dist, now)
-        if ent_dist <= GUARD_HOSTILE_R then
-            S._hostile_near_guard = true
-            S._hostile_near_guard_at = now
-        end
-
-        -- approach boost: fast-closing attackers need slightly earlier block
-        -- this is the ONLY lead modifier — simpler = more reliable
         local approach_boost = 0
-        if closing_speed > 10 then approach_boost = 0.03  -- dash-speed: 30ms
-        elseif closing_speed > 5 then approach_boost = 0.02  -- fast walk: 20ms
-        end
+        if closing_speed > 10 then approach_boost = 0.03
+        elseif closing_speed > 5 then approach_boost = 0.02 end
 
-        -- pre-scan feints once per entity (avoids O(tracks^2))
+        -- feint pre-scan: feint cancels queued follow-up phases and holds an active
+        -- guard only while the feint animation is visibly playing
         local _has_feint = false
         local _feint_rem = 0
         if C.anti_feint then
@@ -4940,12 +4472,12 @@ local function combat_tick()
             end
         end
         if _has_feint then
-            -- feint cancels any pre-registered follow-up phase (Naginata p2 in the gap)
             local fpref = ek .. "|"
             local fdrop = false
             for fk, fd in pairs(G.demands) do
                 if fd.attack_key and tostring(fd.attack_key):sub(1, #fpref) == fpref then
-                    G.demands[fk] = nil; fdrop = true
+                    G.demands[fk] = nil
+                    fdrop = true
                 end
             end
             for tk, tinf in pairs(S.tracking) do
@@ -4954,12 +4486,6 @@ local function combat_tick()
             if S.pistol_windups then S.pistol_windups[ent.char] = nil end
             if S._counter_pending_p2 then S._counter_pending_p2[ent.char.Name] = nil end
             if G.down or G.blocking then
-                -- hold only while the feint animation is actually playing (+ short tail):
-                -- releasing a held guard starts WHIFF end-lag (~0.4s, CanBlock false), so
-                -- ride the feint out; a real follow-up animation then extends the hold
-                -- through its own window, or gets dropped early for a fresh deflect press
-                -- cap the hold at feint_hold_grace: shorter feints release sooner,
-                -- long / held feint poses never hold past the old 0.30s ceiling
                 local frem = _feint_rem + 0.10
                 local fcap = G.feint_hold_grace or 0.30
                 if frem > fcap then frem = fcap end
@@ -4978,7 +4504,6 @@ local function combat_tick()
                 G.feint_hold_flag = false
             end
         elseif G.feint_hold_flag then
-            -- feint animation ended (or was cancelled): stop extending the hold
             G.feint_hold_flag = false
             G.feint_hold_at = now
             if (G.down or G.blocking) and G.hold_until > now + 0.10 then
@@ -4986,7 +4511,7 @@ local function combat_tick()
             end
         end
 
-        -- entity classification: horde zombie vs other NPC
+        -- classification: horde zombie vs other NPC vs player
         local _is_npc_char = not Players:GetPlayerFromCharacter(ent.char)
         local _is_zombie = false
         if _is_npc_char then
@@ -4995,12 +4520,12 @@ local function combat_tick()
                 or (type(ent.char.Name) == "string" and ent.char.Name:match("^Zombie") ~= nil)
         end
         local _is_npc = _is_npc_char and ((_is_zombie and C.zombie_parry) or ((not _is_zombie) and C.npc_parry))
-        local _entity_parry_ok = (not _is_npc_char) or _is_npc  -- AI duelists use player anims: honor npc/zombie toggles here too
+        local _entity_parry_ok = (not _is_npc_char) or _is_npc
         if _is_npc_char and C.npc_parry_dbg then
-            local _npc_seen = S._npc_names_seen or {}
-            S._npc_names_seen = _npc_seen
-            if not _npc_seen[ent.char.Name] then
-                _npc_seen[ent.char.Name] = true
+            local seen = S._npc_names_seen or {}
+            S._npc_names_seen = seen
+            if not seen[ent.char.Name] then
+                seen[ent.char.Name] = true
                 local tags = {}
                 pcall(function() tags = CS:GetTags(ent.char) end)
                 warn(fmt("[npc-dbg] DETECTED: '%s' parry=%s zombie=%s tags=[%s]",
@@ -5012,28 +4537,16 @@ local function combat_tick()
             if not track.Animation then continue end
             local id = track.Animation.AnimationId
             if not id or id == "" then continue end
-
             local atk = ATTACKS[id]
+
             if not atk then
-                -- NPC / zombie parry: only real attack animations (hitStart marker) are parried.
-                -- Draw / block / dodge / flinch / emote / other one-shots must never press guard.
+                -- NPC / zombie parry: learned hit timing (marker / HP calibration)
                 if _is_npc and parry_ok and not NON_COMBAT[id] and not FEINTS[id] and not SHEATHED_ANIMS[id] then
                     local ntp = track.TimePosition
                     local nspd = track.Speed
                     local nlen = track.Length
                     local max_len = _is_zombie and 4.0 or 2.5
                     local max_dist = _is_zombie and 11 or 9
-                    if C.npc_parry_dbg and ntp < 0.1 then
-                        local reasons = {}
-                        if nspd <= 0.1 then table.insert(reasons, fmt("spd=%.2f<=0.1", nspd)) end
-                        if nlen < 0.15 then table.insert(reasons, fmt("len=%.2f<0.15", nlen)) end
-                        if nlen >= max_len then table.insert(reasons, fmt("len=%.2f>=%.1f", nlen, max_len)) end
-                        if track.Looped then table.insert(reasons, "looped") end
-                        if ent_dist > max_dist then table.insert(reasons, fmt("dist=%.0f>%d", ent_dist, max_dist)) end
-                        warn(fmt("[npc-dbg] %s anim=%s len=%.2f spd=%.2f loop=%s dist=%.0f %s",
-                            ent.char.Name, tostring(id):sub(-8), nlen, nspd, tostring(track.Looped), ent_dist,
-                            (#reasons == 0) and "PASS" or ("REJECT: " .. table.concat(reasons, ", "))))
-                    end
                     if nspd > 0.1 and nlen >= 0.15 and nlen < max_len and not track.Looped and ent_dist <= max_dist then
                         local nkey = get_track_key(ek, "npc|" .. id)
                         local ninf = S.tracking[nkey]
@@ -5041,26 +4554,23 @@ local function combat_tick()
                         if not ninf then
                             ninf = {
                                 start = now, reacted = false, npc = true, track = track, max_dot = -1,
-                                char = ent.char, zombie = _is_zombie,
-                                anim_key = id,
-                                prev_ntp = -1,
+                                char = ent.char, zombie = _is_zombie, anim_key = id, prev_ntp = -1,
                             }
                             S.tracking[nkey] = ninf
-                            pcall(function()
-                                ninf._marker_conn = track:GetMarkerReachedSignal("hitStart"):Connect(function()
-                                    if ninf.track ~= track then return end
-                                    ninf.marker_hit = true
-                                    local mtp = track.TimePosition
-                                    ninf.marker_tp = mtp
-                                    if (mtp or 0) > 0.02 then
-                                        _npc_marker_tp[ninf.anim_key] = mtp
-                                    end
+                            if type(track.GetMarkerReachedSignal) == "function" then
+                                pcall(function()
+                                    ninf._marker_conn = track:GetMarkerReachedSignal("hitStart"):Connect(function()
+                                        if ninf.track ~= track then return end
+                                        ninf.marker_hit = true
+                                        local mtp = track.TimePosition
+                                        ninf.marker_tp = mtp
+                                        if (mtp or 0) > 0.02 then _npc_marker_tp[ninf.anim_key] = mtp end
+                                    end)
                                 end)
-                            end)
+                            end
                         end
                         if ninf then
                             if ninf.prev_ntp and ninf.prev_ntp >= 0 and ntp + 0.05 < ninf.prev_ntp then
-                                -- same track object replayed: new swing
                                 ninf.reacted = false
                                 ninf.marker_hit = false
                                 ninf.marker_tp = nil
@@ -5080,54 +4590,37 @@ local function combat_tick()
                                 local hit_tp = ZOMBIE_KNOWN_HIT_TP[id] or _npc_hit_tp[ninf.anim_key] or _npc_marker_tp[ninf.anim_key]
                                 local lead_real = math.min(PARRY_LEAD + (S._ping_s or 0), PARRY_LEAD_MAX)
                                 if hit_tp then
-                                    -- learned timing (hitStart marker / confirmed hit): one precise block before impact
                                     local ntrig = math.max(0.02, hit_tp - lead_real * nspd)
-                                    if C.npc_parry_dbg and ntp >= ntrig and not ninf._dbg_trig then
-                                        ninf._dbg_trig = true
-                                        local why = {}
-                                        if (now - S.last_p) < PARRY_CD then table.insert(why, "parry_cd") end
-                                        if #why > 0 then
-                                            warn(fmt("[npc-dbg] TRIGGER BLOCKED %s: %s", ent.char.Name, table.concat(why, ", ")))
-                                        end
-                                    end
-                                    if ntp >= ntrig and (now - S.last_p) >= PARRY_CD then
+                                    if ntp >= ntrig and ninf.max_dot > 0.40 and facing_dot(er, mp) > 0.15
+                                        and (now - S.last_p) >= PARRY_CD then
                                         smooth_face(mr, er)
                                         ninf.reacted = true
                                         S.last_p = now
                                         S.parries += 1
                                         local wstart = now + math.max(0, (hit_tp - ntp) / math.max(nspd, 0.05))
-                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc", wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc", { npc = true, zombie = _is_zombie, char = ent.char, anim_id = id })
-                                        dbg(fmt("NPC-PARRY #%d %s%s len=%.2f @%.0f/%.0fms d=%.0f dot=%.2f trig=%.0fms",
-                                            S.parries, ent.char.Name, _is_zombie and " [Z]" or "", nlen,
-                                            ntp * 1000, nlen * 1000, ent_dist, ninf.max_dot, ntrig * 1000))
+                                        guard_demand(nkey .. "|" .. tostring(ninf.start) .. "|npc",
+                                            wstart - lead_real, wstart, wstart + 0.28, ent.char.Name .. "|npc",
+                                            { char = ent.char, npc = true, zombie = _is_zombie, anim_id = id })
                                     end
                                     if ntp > nlen * 0.94 then ninf.reacted = true end
+                                else
+                                    -- no hitStart marker seen yet: wait silently (no blind probes)
+                                    if ntp > nlen * 0.94 then ninf.reacted = true end
                                 end
-                                -- no hitStart marker yet: wait silently, never probe blind on random anims
-                                if ntp > nlen * 0.94 then ninf.reacted = true end
                             end
                         end
-                    end
-                end
-                -- debug: log unknown anims (players only, NPCs handled above)
-                if C.debug and track.TimePosition < 0.10 and track.Speed > 0 then
-                    local wn = get_weapon_name(ent.char)
-                    if wn and wn ~= "?" and not FEINTS[id] and not NON_COMBAT[id]
-                       and track.Length > 0.2 and track.Length < 5 then
-                        dbg(fmt("UNK_ANIM %s [%s] id=%s len=%.3f spd=%.2f",
-                            ent.char.Name, wn, id, track.Length, track.Speed))
                     end
                 end
                 continue
             end
 
+            -- ================= known attack: guard scheduler =================
             local spd = track.Speed
             if spd <= 0 then continue end
             local tp = track.TimePosition
             local key = get_track_key(ek, id)
             local info = S.tracking[key]
 
-            -- speed-adjusted fresh detection: faster anims need wider window
             local fresh_threshold = DETECT_FRESH * spd
             if tp < fresh_threshold then
                 if not info or info.reacted or (now - info.start) > 0.5 or info.track ~= track then
@@ -5140,22 +4633,13 @@ local function combat_tick()
                     end
                 end
             end
-
             if not info or info.reacted then continue end
-            -- stale track: old animation blending out while new one started
-            -- without this, the old track (high tp) would corrupt the new entry
             if info.track ~= track then continue end
 
-            -- update max_dot: peak facing toward us during entire wind-up
-            -- handles spinners: even if facing away NOW, captures the frame they faced us
             local cur_dot = facing_dot(er, mp)
             info.max_dot = math.max(info.max_dot or -1, cur_dot)
 
-            -- determine which hit phase we're targeting
             local phase = info.phase or 1
-
-            -- phase-aware reach: shaft phase (reach = dump shaft reach) can only connect
-            -- if distance <= reach + remaining lunge (dump lunge law, lunge_d = final hitEnd)
             if phase == 1 and atk.hit2 then
                 local lunge_d0 = atk.hit2end or atk.hitend or 0
                 local lunge_cap0 = 0
@@ -5170,19 +4654,14 @@ local function combat_tick()
             end
 
             local target_hit = (phase == 2 and atk.hit2) and atk.hit2 or atk.hit
-
-            -- ranged: add projectile travel time to hit timing
-            -- fire_at (anim time) + travel (dist/speed) = total hit time in anim space
             if atk.ranged then
                 local travel = ent_dist / PISTOL_PROJ_SPEED
-                target_hit = target_hit + travel * spd  -- scale to anim time
+                target_hit = target_hit + travel * spd
             end
 
-            -- ================= v7322 combat guard scheduler =================
-            -- Phase hit window in real seconds from now (animation clip -> real time)
+            -- phase window in clip time -> real seconds from now
             local phase_hit_start, phase_hit_end
             if atk.ranged then
-                -- target_hit already includes projectile travel (scaled to clip time)
                 phase_hit_start = target_hit
                 phase_hit_end = target_hit + 0.10 * spd
             elseif phase == 1 and atk.hit2 then
@@ -5198,10 +4677,10 @@ local function combat_tick()
             local t_win_start = math.max(0, (phase_hit_start - tp) / spd)
             local t_win_end = math.max(t_win_start, (phase_hit_end - tp) / spd)
 
-            local do_parry_ok = C.parry_on and not S.pvp_safe and _entity_parry_ok
+            local do_parry_ok = parry_ok and _entity_parry_ok
             if C.parry_on then smooth_face(mr, er) end
 
-            -- closing speed toward us: measured delta + live root velocity projection
+            -- closing speed toward us
             local approach = closing_speed or 0
             pcall(function()
                 local ep = er.Position
@@ -5220,7 +4699,7 @@ local function combat_tick()
             end)
             if approach < 0 then approach = 0 elseif approach > 36 then approach = 36 end
 
-            -- threat gate: can this phase physically reach us, and when?
+            -- threat gate: swept segment vs body box, then reach curve, then radial
             local gate_ok, t_contact = false, nil
             if atk.ranged then
                 if ent_dist <= 16 then
@@ -5241,7 +4720,6 @@ local function combat_tick()
                     if lunge_cap < 0 then lunge_cap = 0 end
                 end
 
-                -- my current pose AABB in root-local space (cached once per frame)
                 if S._body_frame ~= S.fn then
                     S._body_frame = S.fn
                     S._body_bb = nil
@@ -5291,7 +4769,6 @@ local function combat_tick()
                     end)
                 end
 
-                -- attacker yaw rate + lateral relative drift (long pole sweeps depend on both)
                 local om_yaw, lat_x, lat_z = 0, 0, 0
                 if atk.seg and er and er.CFrame then
                     pcall(function()
@@ -5332,7 +4809,6 @@ local function combat_tick()
                     end)
                 end
 
-                -- primary predictor: live swept blade segment vs body AABB
                 local geom_used = false
                 local sg = (phase == 2 and atk.seg2) or atk.seg
                 if sg and er and er.CFrame and S._body_bb and S._body_root then
@@ -5365,14 +4841,11 @@ local function combat_tick()
                         geom_used = (t_contact ~= nil)
                     end
                 end
-                -- secondary: radial reach curve from the dump
                 if not t_contact and atk.curve then
                     local c = (phase == 2 and atk.curve2) or atk.curve
                     t_contact = contact_from_curve(ent_dist, c, atk.h or 0, tp, spd, approach, lunge_d, max_close)
                     geom_used = (t_contact ~= nil)
                 end
-                -- final safety net: geometry can miss a fast spin / late touch; a phase
-                -- that is physically in reach of its active window must still be guarded
                 if not t_contact then
                     local ok_r, tc_r = should_parry_attack(ent_dist, phase_reach, t_win_start, t_win_end, approach, lunge_cap)
                     if ok_r then
@@ -5394,8 +4867,6 @@ local function combat_tick()
             if not t_contact then t_contact = t_win_start end
             if gate_ok then info.gate_false_at = nil end
 
-            -- exact press timing: server BlockRequest arrival should land PARRY_LEAD
-            -- before predicted contact (Data Ping is RTT)
             local ping_raw = S._ping_s or 0
             local ping_s = S._ping_lead_s or ping_raw
             local lead_real = math.min(PARRY_LEAD + ping_s + (G.path_lead_extra or 0) + (S.lead_bias or 0), PARRY_LEAD_MAX)
@@ -5407,8 +4878,6 @@ local function combat_tick()
                 lead_real = feint_safe_lead
             end
 
-            -- hold/release management while a guard is already up (tap-only: never
-            -- bridge a resolved contact into the next attack)
             if do_parry_ok and gate_ok and t_contact <= 1.50 then
                 S._guard_attack_active = now
                 if G.down or G.blocking then
@@ -5427,11 +4896,9 @@ local function combat_tick()
                         end
                     end
                 end
-                -- reactive auto-unsheathe only for an attack that can actually reach us
                 if sheathed_this_frame then press_unsheathe(true) end
             end
 
-            -- feint: cancel every queued phase of this attack
             if _has_feint then
                 info.reacted = true
                 S.feints += 1
@@ -5463,8 +4930,6 @@ local function combat_tick()
             end
 
             if not gate_ok then
-                -- sweep no longer intersects us: after 60ms of persistent misses abort
-                -- the queued demand so a guard can release early
                 if not info.gate_false_at or info.gate_false_s ~= info.start then
                     info.gate_false_at = now
                     info.gate_false_s = info.start
@@ -5490,10 +4955,8 @@ local function combat_tick()
                 continue
             end
 
-            -- reactive parry draw as soon as a reachable swing exists
             if sheathed_this_frame and do_parry_ok then press_unsheathe(true) end
 
-            -- snap/lerp face to the most imminent attacker at end of tick
             if do_parry_ok and C.face_enemy then
                 local snap_now = C.instant_face or (t_contact <= FACE_SNAP_WINDOW)
                 if not S._face_focus or t_contact < S._face_focus.t then
@@ -5505,7 +4968,6 @@ local function combat_tick()
             local time_to_action = t_contact - action_lead
             if time_to_action > 0.02 then continue end
 
-            -- guard-dodge when exhaustion is critical (requires dodge parent ON)
             if C.dodge_on and C.guard_dodge and S.my_exhaustion >= C.guard_dodge_pct
                 and (now - S.last_d) >= DODGE_CD then
                 info.reacted = true
@@ -5530,7 +4992,6 @@ local function combat_tick()
                 S.parries += 1
                 if sheathed_this_frame then press_unsheathe(true) end
                 if phase == 1 and atk.hit2 then
-                    -- phase 2 gets its own live geometry prediction and fresh tap
                     info.phase = 2
                 else
                     info.reacted = true
@@ -5548,7 +5009,7 @@ local function combat_tick()
                     info.reacted = true
                 end
             end
-            -- combo predictor: track enemy combo state after reaction
+
             if info.reacted and C.combo_predict then
                 local ename = ent.char.Name
                 local chain = COMBO_CHAIN[atk.weapon]
@@ -5557,13 +5018,12 @@ local function combat_tick()
                     weapon = atk.weapon,
                     last_atk = atk.name,
                     time = now,
-                    next_pred = next_name,  -- nil = combo end
+                    next_pred = next_name,
                 }
             end
         end
     end
 
-    -- v6: snap/lerp face to the most imminent attacker, then process new demands
     if S._face_focus and parry_ok and C.face_enemy then
         local f = S._face_focus
         if f.snap or C.instant_face then snap_face(mr, f.er) else smooth_face(mr, f.er) end
@@ -5574,24 +5034,23 @@ local function combat_tick()
         for k, v in pairs(S.tracking) do
             if now - v.start > 3 then S.tracking[k] = nil end
         end
-        -- gc stale approach data + key cache
         for k, v in pairs(S.ent_pos) do
             if now - v.time > 2 then S.ent_pos[k] = nil; _key_cache[k] = nil end
         end
-        -- gc stale combo predictions (3s timeout)
         for k, v in pairs(S.combo_state) do
             if now - v.time > 3 then S.combo_state[k] = nil end
         end
     end
 end
 
------------- esp engine ------------
+------------ esp engine (v5.74 rewrite) ------------
 local esp_root, esp_was_on, clear_esp, update_esp
 do
 esp_root = Instance.new("Folder")
-esp_root.Name = "RE"; esp_root.Parent = gui_parent
+esp_root.Name = "RE"
+esp_root.Parent = gui_parent
+esp_was_on = false
 
--- hide: toggle visibility off (instant, no instance churn)
 local function hide_esp(key)
     local d = S.esp_data[key]
     if d then
@@ -5601,18 +5060,16 @@ local function hide_esp(key)
     end
 end
 
--- destroy: remove instances permanently (entity gone/dead)
 function clear_esp(key)
     local d = S.esp_data[key]
     if d then
         if d.hl then pcall(d.hl.Destroy, d.hl) end
         if d.bb then pcall(d.bb.Destroy, d.bb) end
-        if d.anchor then pcall(d.anchor.Destroy, d.anchor) end  -- lore waypoint anchor
+        if d.anchor then pcall(d.anchor.Destroy, d.anchor) end
         S.esp_data[key] = nil
     end
 end
 
--- show: unhide previously hidden esp
 local function show_esp(key)
     local d = S.esp_data[key]
     if d and d.hidden then
@@ -5626,104 +5083,115 @@ local function make_char_esp(char)
     local head = char:FindFirstChild("Head")
     local adornee = head or hrp(char) or char:FindFirstChildWhichIsA("BasePart")
     if not adornee then return nil end
-
     local hl = Instance.new("Highlight")
     hl.FillTransparency = C.hl_fill
     hl.OutlineTransparency = C.hl_outline
     hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    hl.Adornee = char; hl.Parent = esp_root
+    hl.Adornee = char
+    hl.Parent = esp_root
 
     local bb = Instance.new("BillboardGui")
     bb.Size = UDim2.new(0, 160, 0, 64)
     bb.StudsOffset = Vector3.new(0, 3.2, 0)
-    bb.AlwaysOnTop = true; bb.LightInfluence = 0
-    bb.MaxDistance = C.esp_range; bb.Adornee = adornee; bb.Parent = esp_root
+    bb.AlwaysOnTop = true
+    bb.LightInfluence = 0
+    bb.MaxDistance = C.esp_range
+    bb.Adornee = adornee
+    bb.Parent = esp_root
 
-    local n = Instance.new("TextLabel")
-    n.Name = "N"; n.Size = UDim2.new(1, 0, 0, 16)
-    n.BackgroundTransparency = 1; n.TextColor3 = T.text
-    n.TextSize = 13; n.Font = Enum.Font.GothamBold
-    n.TextStrokeTransparency = 0.35; n.TextStrokeColor3 = Color3.new(0,0,0)
-    n.Parent = bb
+    local name_lbl = Instance.new("TextLabel")
+    name_lbl.Name = "N"; name_lbl.Size = UDim2.new(1, 0, 0, 16)
+    name_lbl.BackgroundTransparency = 1; name_lbl.TextColor3 = T.text
+    name_lbl.TextSize = 13; name_lbl.Font = Enum.Font.GothamBold
+    name_lbl.TextStrokeTransparency = 0.35; name_lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    name_lbl.Parent = bb
 
-    -- weapon name label (below name)
-    local wl = Instance.new("TextLabel")
-    wl.Name = "W"; wl.Size = UDim2.new(1, 0, 0, 12)
-    wl.Position = UDim2.new(0, 0, 0, 16)
-    wl.BackgroundTransparency = 1; wl.TextColor3 = T.sec
-    wl.TextSize = 10; wl.Font = Enum.Font.Gotham
-    wl.TextStrokeTransparency = 0.45; wl.TextStrokeColor3 = Color3.new(0,0,0)
-    wl.Visible = false; wl.Parent = bb
+    local weapon_lbl = Instance.new("TextLabel")
+    weapon_lbl.Name = "W"; weapon_lbl.Size = UDim2.new(1, 0, 0, 12)
+    weapon_lbl.Position = UDim2.new(0, 0, 0, 16)
+    weapon_lbl.BackgroundTransparency = 1; weapon_lbl.TextColor3 = T.sec
+    weapon_lbl.TextSize = 10; weapon_lbl.Font = Enum.Font.Gotham
+    weapon_lbl.TextStrokeTransparency = 0.45; weapon_lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    weapon_lbl.Visible = false; weapon_lbl.Parent = bb
 
-    local hb = Instance.new("Frame")
-    hb.Name = "HB"; hb.Size = UDim2.new(0.6, 0, 0, 3)
-    hb.Position = UDim2.new(0.2, 0, 0, 31)
-    hb.BackgroundColor3 = Color3.fromRGB(18,20,28); hb.BorderSizePixel = 0
-    hb.Parent = bb
-    Instance.new("UICorner", hb).CornerRadius = UDim.new(0, 2)
+    local hp_bg = Instance.new("Frame")
+    hp_bg.Name = "HB"; hp_bg.Size = UDim2.new(0.6, 0, 0, 3); hp_bg.Position = UDim2.new(0.2, 0, 0, 31)
+    hp_bg.BackgroundColor3 = Color3.fromRGB(18, 20, 28); hp_bg.BorderSizePixel = 0; hp_bg.Parent = bb
+    Instance.new("UICorner", hp_bg).CornerRadius = UDim.new(0, 2)
+    local hp_fill = Instance.new("Frame")
+    hp_fill.Name = "F"; hp_fill.Size = UDim2.new(1, 0, 1, 0)
+    hp_fill.BackgroundColor3 = T.pos; hp_fill.BorderSizePixel = 0; hp_fill.Parent = hp_bg
+    Instance.new("UICorner", hp_fill).CornerRadius = UDim.new(0, 2)
 
-    local hf = Instance.new("Frame")
-    hf.Name = "F"; hf.Size = UDim2.new(1, 0, 1, 0)
-    hf.BackgroundColor3 = T.pos; hf.BorderSizePixel = 0; hf.Parent = hb
-    Instance.new("UICorner", hf).CornerRadius = UDim.new(0, 2)
+    local ex_bg = Instance.new("Frame")
+    ex_bg.Name = "EB"; ex_bg.Size = UDim2.new(0.6, 0, 0, 3); ex_bg.Position = UDim2.new(0.2, 0, 0, 36)
+    ex_bg.BackgroundColor3 = Color3.fromRGB(18, 20, 28); ex_bg.BorderSizePixel = 0
+    ex_bg.Visible = false; ex_bg.Parent = bb
+    Instance.new("UICorner", ex_bg).CornerRadius = UDim.new(0, 2)
+    local ex_fill = Instance.new("Frame")
+    ex_fill.Name = "F"; ex_fill.Size = UDim2.new(0, 0, 1, 0)
+    ex_fill.BackgroundColor3 = Color3.fromRGB(230, 170, 50); ex_fill.BorderSizePixel = 0; ex_fill.Parent = ex_bg
+    Instance.new("UICorner", ex_fill).CornerRadius = UDim.new(0, 2)
 
-    -- exhaustion bar (posture, below health bar)
-    local eb = Instance.new("Frame")
-    eb.Name = "EB"; eb.Size = UDim2.new(0.6, 0, 0, 3)
-    eb.Position = UDim2.new(0.2, 0, 0, 36)
-    eb.BackgroundColor3 = Color3.fromRGB(18,20,28); eb.BorderSizePixel = 0
-    eb.Visible = false; eb.Parent = bb
-    Instance.new("UICorner", eb).CornerRadius = UDim.new(0, 2)
-
-    local ef = Instance.new("Frame")
-    ef.Name = "F"; ef.Size = UDim2.new(0, 0, 1, 0)
-    ef.BackgroundColor3 = Color3.fromRGB(230, 170, 50); ef.BorderSizePixel = 0; ef.Parent = eb
-    Instance.new("UICorner", ef).CornerRadius = UDim.new(0, 2)
-
-    local dl = Instance.new("TextLabel")
-    dl.Name = "D"; dl.Size = UDim2.new(1, 0, 0, 14)
-    dl.Position = UDim2.new(0, 0, 0, 42)
-    dl.BackgroundTransparency = 1; dl.TextColor3 = T.muted
-    dl.TextSize = 11; dl.Font = Enum.Font.Gotham
-    dl.TextStrokeTransparency = 0.5; dl.TextStrokeColor3 = Color3.new(0,0,0)
-    dl.Parent = bb
-
+    local dist_lbl = Instance.new("TextLabel")
+    dist_lbl.Name = "D"; dist_lbl.Size = UDim2.new(1, 0, 0, 14); dist_lbl.Position = UDim2.new(0, 0, 0, 42)
+    dist_lbl.BackgroundTransparency = 1; dist_lbl.TextColor3 = T.muted
+    dist_lbl.TextSize = 11; dist_lbl.Font = Enum.Font.Gotham
+    dist_lbl.TextStrokeTransparency = 0.5; dist_lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    dist_lbl.Parent = bb
     return { hl = hl, bb = bb }
 end
 
-local function make_frag_esp(inst)
-    local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart")
-    if not part then return nil end
-
+local function make_marker_esp(part, width, height)
     local bb = Instance.new("BillboardGui")
-    bb.Size = UDim2.new(0, 80, 0, 20)
+    bb.Size = UDim2.new(0, width or 80, 0, height or 20)
     bb.StudsOffset = Vector3.new(0, 2.4, 0)
     bb.AlwaysOnTop = true; bb.LightInfluence = 0; bb.MaxDistance = C.esp_range
     bb.Adornee = part; bb.Parent = esp_root
-
     local lbl = Instance.new("TextLabel")
     lbl.Name = "N"; lbl.Size = UDim2.new(1, 0, 1, 0)
     lbl.BackgroundTransparency = 1; lbl.TextColor3 = C.col_frag
     lbl.TextSize = 11; lbl.Font = Enum.Font.GothamBold
-    lbl.TextStrokeTransparency = 0.35; lbl.TextStrokeColor3 = Color3.new(0,0,0)
+    lbl.TextStrokeTransparency = 0.35; lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
     lbl.Parent = bb
     return { bb = bb }
 end
 
--- esp state tracking for toggle optimization
-esp_was_on = false
+local function esp_scan_npcs(player_chars, me)
+    S.npc_cache = {}
+    local function scan(parent, depth)
+        if depth > 3 then return end
+        local ok, children = pcall(parent.GetChildren, parent)
+        if not ok then return end
+        for _, obj in ipairs(children) do
+            if obj:IsA("Model") then
+                local h = obj:FindFirstChildOfClass("Humanoid")
+                if h then
+                    if not player_chars[obj] and obj ~= me and (tonumber(h.Health) or 0) > 0 then
+                        local n = obj.Name:lower()
+                        if not (n:find("corpse") or n:find("dead") or n:find("body") or n:find("disruptor")) then
+                            S.npc_cache[obj] = { char = obj, hum = h, kind = "npc" }
+                        end
+                    end
+                else
+                    scan(obj, depth + 1)
+                end
+            elseif obj:IsA("Folder") then
+                scan(obj, depth + 1)
+            end
+        end
+    end
+    pcall(function() scan(workspace, 0) end)
+end
 
 function update_esp()
     if not C.esp_on then
-        -- toggle OFF: hide all instead of destroy (instant toggle)
         if esp_was_on then
             for k in pairs(S.esp_data) do hide_esp(k) end
             esp_was_on = false
         end
         return
     end
-
-    -- toggle ON: unhide previously hidden entries
     if not esp_was_on then
         for k in pairs(S.esp_data) do show_esp(k) end
         esp_was_on = true
@@ -5734,7 +5202,8 @@ function update_esp()
     local mr = hrp(me)
     local mp = mr and mr.Position
     local valid = {}
-    local plrs, pc = get_players_cached()
+    local plrs, player_chars = get_players_cached()
+    local now_esp = tick()
 
     if C.esp_players then
         for _, p in ipairs(plrs) do
@@ -5747,53 +5216,25 @@ function update_esp()
         end
     end
 
-    -- npc esp: throttled workspace scan (every 2s instead of every update)
     if C.esp_npcs then
-        local now_npc = tick()
-        if now_npc - S.npc_scan_stamp > 2.0 then
-            S.npc_scan_stamp = now_npc
-            S.npc_cache = {}
-            local function scan(parent, depth)
-                if depth > 3 then return end
-                local ok, ch = pcall(parent.GetChildren, parent)
-                if not ok then return end
-                for _, obj in ipairs(ch) do
-                    if obj:IsA("Model") then
-                        local h = obj:FindFirstChildOfClass("Humanoid")
-                        if h and not pc[obj] and obj ~= me and h.Health > 0 then
-                            local n = obj.Name:lower()
-                            if n:find("corpse") or n:find("dead") or n:find("body") or n:find("disruptor") then
-                                -- skip decorative
-                            else
-                                S.npc_cache[obj] = { char = obj, hum = h, kind = "npc" }
-                            end
-                        elseif not h then scan(obj, depth + 1) end
-                    elseif obj:IsA("Folder") then scan(obj, depth + 1) end
-                end
-            end
-            pcall(function() scan(workspace, 0) end)
+        if now_esp - S.npc_scan_stamp > 2.0 then
+            S.npc_scan_stamp = now_esp
+            esp_scan_npcs(player_chars, me)
         end
-        -- merge cached npcs into valid set
-        for obj, info in pairs(S.npc_cache) do
-            if info.hum and info.hum.Health > 0 and info.char.Parent then
-                valid[obj] = info
-            end
+        for obj, info in pairs(S.npc_cache or {}) do
+            if info.hum and info.hum.Health > 0 and info.char.Parent then valid[obj] = info end
         end
     end
 
     if C.esp_frags then
         for inst in pairs(S.fragments) do
-            if is_frag_visible(inst) then
-                valid[inst] = { inst = inst, kind = "frag" }
-            end
+            if is_frag_visible(inst) then valid[inst] = { inst = inst, kind = "frag" } end
         end
     end
 
     if C.esp_lore then
-        -- waypoint-based: iterate all known lore positions (live + static + entrances)
         for key, wp in pairs(S.lore_positions) do
-            local lore_key = "lore_" .. key
-            -- use live instance position if available, otherwise static waypoint
+            local lk = "lore_" .. key
             local pos = wp.pos
             if wp.inst and is_alive(wp.inst) then
                 local ok_p, p = pcall(function()
@@ -5805,24 +5246,15 @@ function update_esp()
             end
             if pos then
                 if wp.kind == "entrance" then
-                    -- entrance markers: always visible, never "collected"
-                    valid[lore_key] = {
-                        kind = "lore",
-                        lore_key = key,
-                        pos = pos,
-                        collected = false,
-                        lore_kind = "entrance",
-                        is_waypoint = true,
-                        entrance_name = wp.ename,
-                        entrance_area = wp.earea,
-                        entrance_note = wp.enote,
+                    valid[lk] = {
+                        kind = "lore", lore_key = key, pos = pos, collected = false,
+                        lore_kind = "entrance", is_waypoint = true,
+                        entrance_name = wp.ename, entrance_area = wp.earea, entrance_note = wp.enote,
                     }
                 else
                     local d = LORE_DATA[key]
-                    valid[lore_key] = {
-                        kind = "lore",
-                        lore_key = key,
-                        pos = pos,
+                    valid[lk] = {
+                        kind = "lore", lore_key = key, pos = pos,
                         collected = is_lore_collected(key),
                         lore_kind = d and d.kind or "collect",
                         is_waypoint = wp.inst == nil or not is_alive(wp.inst),
@@ -5832,7 +5264,6 @@ function update_esp()
         end
     end
 
-    local now_esp = tick()
     for key, d in pairs(S.esp_data) do
         if not valid[key] then
             if d.kind == "npc" then
@@ -5842,72 +5273,54 @@ function update_esp()
                 clear_esp(key)
             end
         else
-            if d then d.gone_at = nil end
+            d.gone_at = nil
         end
     end
 
     for key, info in pairs(valid) do
         local data = S.esp_data[key]
-
         if info.kind == "frag" then
-            if not data then data = make_frag_esp(info.inst); if data then data.kind = "frag"; S.esp_data[key] = data end end
-            if data and mp then
-                local part = info.inst:IsA("BasePart") and info.inst
-                    or info.inst:FindFirstChildWhichIsA("BasePart", true)
-                if part then
+            local part = info.inst:IsA("BasePart") and info.inst or info.inst:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                if not data then
+                    data = make_marker_esp(part)
+                    if data then data.kind = "frag"; S.esp_data[key] = data end
+                end
+                if data and mp then
                     local d = mag(mp, part.Position)
                     if d > C.esp_range then
                         clear_esp(key)
                     else
                         local n = data.bb:FindFirstChild("N")
-                        if n then
-                            n.Text = fmt("Fragment  %dm", d)
-                            n.TextColor3 = C.col_frag
-                        end
+                        if n then n.Text = fmt("Fragment  %dm", d); n.TextColor3 = C.col_frag end
                     end
                 end
             end
         elseif info.kind == "lore" then
-            -- waypoint-based lore rendering
             if not data and mp and info.pos then
-                -- create anchor part for BillboardGui (invisible, non-colliding)
                 local ok_a, anchor = pcall(function()
                     local p = Instance.new("Part")
                     p.Name = "LoreAnchor_" .. tostring(info.lore_key)
                     p.Size = Vector3.new(0.1, 0.1, 0.1)
-                    p.Transparency = 1
-                    p.CanCollide = false
-                    p.CanQuery = false
-                    p.Anchored = true
-                    p.Position = info.pos
-                    p.Parent = workspace.CurrentCamera
+                    p.Transparency = 1; p.CanCollide = false; p.CanQuery = false; p.Anchored = true
+                    p.Position = info.pos; p.Parent = workspace.CurrentCamera
                     return p
                 end)
                 if ok_a and anchor then
-                    data = make_frag_esp(anchor)
-                    if data then
-                        data.kind = "lore"
-                        data.anchor = anchor
-                        data.lore_key = info.lore_key
-                        S.esp_data[key] = data
-                    end
+                    data = make_marker_esp(anchor)
+                    if data then data.kind = "lore"; data.anchor = anchor; data.lore_key = info.lore_key; S.esp_data[key] = data end
                 end
             end
             if data and mp and info.pos then
-                -- update anchor position (live instance pos may change)
-                if data.anchor and data.anchor.Parent then
-                    pcall(function() data.anchor.Position = info.pos end)
-                end
+                if data.anchor and data.anchor.Parent then pcall(function() data.anchor.Position = info.pos end) end
                 local d = mag(mp, info.pos)
-                local lore_range = 1500  -- lore waypoints visible from much farther
-                if d > lore_range then
+                if d > 1500 then
                     hide_esp(key)
                 else
                     if data.hidden then show_esp(key) end
                     local n = data.bb:FindFirstChild("N")
                     if n then
                         if info.lore_kind == "entrance" then
-                            -- entrance markers: yellow, show area name + note if any
                             local note_txt = info.entrance_note and (" | " .. info.entrance_note) or ""
                             n.Text = fmt(">> %s  %dm  [%s]%s", info.entrance_name or "Entrance", d, info.entrance_area or "?", note_txt)
                             n.TextColor3 = Color3.fromRGB(255, 200, 50)
@@ -5928,7 +5341,6 @@ function update_esp()
                 end
             end
         else
-            -- range filter
             if mp then
                 local r = hrp(info.char)
                 if r and mag(mp, r.Position) > C.esp_range then
@@ -5936,35 +5348,29 @@ function update_esp()
                     continue
                 end
             end
-
-            -- unhide if was hidden by range filter
             if data and data.hidden then show_esp(key) end
-
-            if not data then data = make_char_esp(info.char); if data then data.kind = info.kind; S.esp_data[key] = data end end
+            if not data then
+                data = make_char_esp(info.char)
+                if data then data.kind = info.kind; S.esp_data[key] = data end
+            end
             if data then
                 local is_ally = is_party_member(info.char) or is_clan_member(info.char) or is_whitelisted(info.char)
                 local is_arena_opp = S.in_arena and info.char ~= LP.Character
                 local is_nearest_opp = S.in_arena and info.char == S.arena_opp
                 local color
-                if is_arena_opp then
-                    color = T.neg
-                elseif is_ally then
-                    color = C.col_ally
-                elseif info.kind == "player" then
-                    color = C.col_player
-                else
-                    color = C.col_npc
-                end
+                if is_arena_opp then color = T.neg
+                elseif is_ally then color = C.col_ally
+                elseif info.kind == "player" then color = C.col_player
+                else color = C.col_npc end
                 data.hl.OutlineColor = color; data.hl.FillColor = color
                 data.hl.FillTransparency = C.hl_fill; data.hl.OutlineTransparency = C.hl_outline
 
                 local nl = data.bb:FindFirstChild("N")
                 if nl then
                     local prefix = is_nearest_opp and "[1v1] " or ""
-                    nl.Text = prefix .. (info.kind == "player" and (info.dname or info.char.Name) or info.char.Name:sub(1,16))
+                    nl.Text = prefix .. (info.kind == "player" and (info.dname or info.char.Name) or info.char.Name:sub(1, 16))
                 end
 
-                -- weapon name + drawn state (uses cached get_weapon_name)
                 local wl = data.bb:FindFirstChild("W")
                 if wl then
                     if C.esp_weapon and info.kind == "player" then
@@ -5976,22 +5382,15 @@ function update_esp()
                                 local my_range = WEAPON_RANGE[S.my_weapon] or 10
                                 local their_range = WEAPON_RANGE[wname] or 10
                                 local diff = my_range - their_range
-                                if diff > 0 then
-                                    label = label .. fmt("  +%d range", diff)
-                                elseif diff < 0 then
-                                    label = label .. fmt("  %d range", diff)
-                                end
+                                if diff > 0 then label = label .. fmt("  +%d range", diff)
+                                elseif diff < 0 then label = label .. fmt("  %d range", diff) end
                             end
                             if C.combo_predict then
                                 local cs = S.combo_state[info.char.Name]
                                 if cs and cs.next_pred and (tick() - cs.time) < 2.5 then
-                                    local is2p = false
-                                    local pred_key = cs.weapon .. "." .. cs.next_pred
-                                    local pred_atk = ATTACK_BY_NAME[pred_key]
-                                    if pred_atk and pred_atk.hit2 then is2p = true end
-                                    label = label .. (is2p
-                                        and fmt("  > %s (2P)", cs.next_pred)
-                                        or  fmt("  > %s", cs.next_pred))
+                                    local pred_atk = ATTACK_BY_NAME[cs.weapon .. "." .. cs.next_pred]
+                                    local is2p = pred_atk and pred_atk.hit2 ~= nil
+                                    label = label .. (is2p and fmt("  > %s (2P)", cs.next_pred) or fmt("  > %s", cs.next_pred))
                                 end
                             end
                             wl.Text = drawn and label or (label .. " (sheathed)")
@@ -6020,22 +5419,17 @@ function update_esp()
 
                 local eb = data.bb:FindFirstChild("EB")
                 if eb then
-                    local show_exhaust = C.esp_exhaustion and info.kind == "player"
-                    eb.Visible = show_exhaust
-                    if show_exhaust then
-                        local char_name = info.char.Name
-                        local ex_val = S.enemy_exhaustion[char_name] or 0
+                    local show_ex = C.esp_exhaustion and info.kind == "player"
+                    eb.Visible = show_ex
+                    if show_ex then
+                        local ex_val = S.enemy_exhaustion[info.char.Name] or 0
                         local ex_pct = math.clamp(ex_val / 100, 0, 1)
                         local ef = eb:FindFirstChild("F")
                         if ef then
                             ef.Size = UDim2.new(ex_pct, 0, 1, 0)
-                            if ex_pct > 0.8 then
-                                ef.BackgroundColor3 = Color3.fromRGB(230, 70, 60)
-                            elseif ex_pct > 0.5 then
-                                ef.BackgroundColor3 = Color3.fromRGB(230, 140, 50)
-                            else
-                                ef.BackgroundColor3 = Color3.fromRGB(230, 170, 50)
-                            end
+                            if ex_pct > 0.8 then ef.BackgroundColor3 = Color3.fromRGB(230, 70, 60)
+                            elseif ex_pct > 0.5 then ef.BackgroundColor3 = Color3.fromRGB(230, 140, 50)
+                            else ef.BackgroundColor3 = Color3.fromRGB(230, 170, 50) end
                         end
                     end
                 end
@@ -6434,7 +5828,7 @@ end
 ------------ forward declarations ------------
 local build_hud  -- forward declare so menu slider callback can reference it
 
------------- resurgence live monitor (reads real game config + attributes) ------------
+------------ resurgence live monitor (v5.74 rewrite) ------------
 local function _res_fmt_dur(sec)
     sec = math.max(0, math.floor(sec or 0))
     local h = math.floor(sec / 3600)
@@ -6445,16 +5839,16 @@ local function _res_fmt_dur(sec)
 end
 
 local function get_resurgence_lines()
-    local RS = game:GetService("ReplicatedStorage")
+    local rs = game:GetService("ReplicatedStorage")
     local cfg = nil
-    pcall(function() cfg = require(RS.Shared.ResurgenceConfig) end)
+    pcall(function() cfg = require(rs.Shared.ResurgenceConfig) end)
     local function cv(k, d)
         local v = cfg and cfg[k]
         if v == nil then return d end
         return v
     end
     local function attr(name, default)
-        local ok, v = pcall(function() return RS:GetAttribute(name) end)
+        local ok, v = pcall(function() return rs:GetAttribute(name) end)
         if ok and v ~= nil then return v end
         return default
     end
@@ -6462,8 +5856,7 @@ local function get_resurgence_lines()
     local frozen = attr("ResurgenceFrozen", false) == true
     local h_state = tostring(attr("HordeState", "IDLE"))
     local h_stage = attr("HordeStage", nil)
-    local h_ends = tonumber(attr("HordePhaseEndsAt", 0)) or 0
-    local h_left = h_ends - workspace:GetServerTimeNow()
+    local h_left = (tonumber(attr("HordePhaseEndsAt", 0)) or 0) - workspace:GetServerTimeNow()
     if not cv("ENABLED", true) then
         return {"RESURGENCE: disabled (ENABLED=false)", "server config has event off"}, "OFF", T.muted
     end
@@ -6472,7 +5865,7 @@ local function get_resurgence_lines()
     local lines = {}
     if active then
         local alive = S.resurgence_alive or 0
-        lines[1] = "RESURGENCE: " .. phase .. " — LIVE EVENT"
+        lines[1] = "RESURGENCE: " .. phase .. " - LIVE EVENT"
         lines[2] = "alive: " .. tostring(alive) .. " | 1 life | last one standing wins"
         lines[3] = string.format("reward: %d scrap | %.1fx kill rewards", cv("REWARD_SCRAP", 15000), cv("EVENT_KILL_MULTIPLIER", 2.5))
         lines[4] = string.format("intro %ds | hard cap %ds | check %ds", cv("INTRO_DURATION", 5), cv("HARD_CAP_DURATION", 420), cv("TRIGGER_CHECK_INTERVAL", 30))
@@ -6516,11 +5909,10 @@ local function get_resurgence_lines()
     end
     local plr_ok = plr_count >= min_plr
     local kill_ok = kills >= kill_req
-    lines[1] = "RESURGENCE: " .. phase .. (frozen and " — FROZEN" or " — idle")
+    lines[1] = "RESURGENCE: " .. phase .. (frozen and " - FROZEN" or " - idle")
     lines[2] = time_line
     lines[3] = string.format("players: %d/%d %s", plr_count, min_plr, plr_ok and "[OK]" or ("[need " .. (min_plr - plr_count) .. " more]"))
-    lines[4] = string.format("kill charge: >=%d/%d seen %s", kills, kill_req,
-        kill_ok and "[OK]" or ("[need >=" .. (kill_req - kills) .. " more]"))
+    lines[4] = string.format("kill charge: >=%d/%d seen %s", kills, kill_req, kill_ok and "[OK]" or ("[need >=" .. (kill_req - kills) .. " more]"))
     local horde_txt = "horde: " .. h_state
     if h_stage then horde_txt = horde_txt .. "/" .. tostring(h_stage) end
     if h_left > 0 then horde_txt = horde_txt .. " | next phase " .. _res_fmt_dur(h_left) end
@@ -6529,7 +5921,7 @@ local function get_resurgence_lines()
     local state, color
     if frozen then
         state, color = "FROZEN", T.muted
-        lines[6] = "server has ResurgenceFrozen=true — event blocked"
+        lines[6] = "server has ResurgenceFrozen=true - event blocked"
     elseif not startup_ok then
         state, color = "WAIT", T.warn
         lines[6] = "needs: " .. (S.last_resurgence_end
@@ -6543,119 +5935,94 @@ local function get_resurgence_lines()
         lines[6] = "needs: >=" .. (kill_req - kills) .. " more kills (server-wide may be higher)"
     elseif startup_maybe then
         state, color = "ELIGIBLE?", T.warn
-        lines[6] = "gates met; startup random roll pending — may trigger on " .. tostring(trig) .. "s checks"
+        lines[6] = "gates met; startup random roll pending - may trigger on " .. tostring(trig) .. "s checks"
     else
         state, color = "ELIGIBLE", T.pos
-        lines[6] = "gates met — may trigger any moment (" .. tostring(trig) .. "s checks)"
+        lines[6] = "gates met - may trigger any moment (" .. tostring(trig) .. "s checks)"
     end
     lines[7] = "personal requirement: " .. tostring(min_life) .. "+ lifetime kills (not exposed to client)"
     return lines, state, color
 end
 
------------- client-side extras: visual skins, fall stun, faster draw ------------
+------------ client-side extras: skins, no fall stun, faster draw (v5.74 rewrite) ------------
 local _vny_extras = { skin_pick = {} }
 do
     local skin_pick = _vny_extras.skin_pick
 
-    local function get_available_skins()
-        local out = {}
+    local function live_cfg_env()
+        local env = nil
+        pcall(function() env = (type(getgenv) == "function" and getgenv()) or _G end)
+        return env
+    end
+    local function publish_live_cfg()
         pcall(function()
-            local RS = game:GetService("ReplicatedStorage")
-            local weapons = RS:FindFirstChild("Weapons")
-            local skins = weapons and weapons:FindFirstChild("Skins")
-            if not skins then return end
-            for _, wf in ipairs(skins:GetChildren()) do
-                if wf:IsA("Folder") then
-                    local list = {}
-                    for _, rig in ipairs(wf:GetChildren()) do
-                        if rig:IsA("Model") and type(rig.Name) == "string" and rig.Name:match("Rig$") then
-                            list[#list + 1] = (rig.Name:gsub("Rig$", ""))
-                        end
-                    end
-                    if #list > 0 then
-                        table.sort(list)
-                        out[#out + 1] = { weapon = wf.Name, skins = list }
-                    end
+            local env = live_cfg_env()
+            if env ~= nil then rawset(env, "_vny_live_cfg", C) end
+        end)
+    end
+    local function live_cfg()
+        local env = live_cfg_env()
+        local c = env and rawget(env, "_vny_live_cfg")
+        if type(c) == "table" then return c end
+        return C
+    end
+
+    -- wrappers from earlier executions capture their own old C table; force the
+    -- old fast_draw/no_fall_stun flags off inside those upvalue tables
+    local function neutralize_old_upvalues(fn)
+        if type(fn) ~= "function" then return false end
+        local cleaned = false
+        if type(debug) == "table" and type(debug.getupvalue) == "function" then
+            for i = 1, 60 do
+                local ok, name, val = pcall(debug.getupvalue, fn, i)
+                if not ok or name == nil then break end
+                if type(val) == "table" and type(val.fast_draw) == "boolean" then
+                    pcall(function() val.fast_draw = false; val.no_fall_stun = false end)
+                    cleaned = true
                 end
             end
-            table.sort(out, function(a, b) return a.weapon < b.weapon end)
-        end)
-        return out
-    end
-    _vny_extras.get_available_skins = get_available_skins
-
-    local function setup_client_extras()
-        -- publish the live config so module wrappers installed by any earlier REMNANT
-        -- execution read the current toggles instead of their stale captured C table
-        local live_env = nil
-        pcall(function()
-            live_env = (type(getgenv) == "function" and getgenv()) or _G
-            if live_env ~= nil then rawset(live_env, "_vny_live_cfg", C) end
-        end)
-        local function live_cfg()
-            local e = nil
-            pcall(function() e = (type(getgenv) == "function" and getgenv()) or _G end)
-            local c = e and rawget(e, "_vny_live_cfg")
-            if type(c) == "table" then return c end
-            return C
-        end
-        -- old v1 wrappers captured their own C table in an upvalue; neutralise it so
-        -- they cannot keep enforcing stale toggles (e.g. fast_draw/no_fall_stun on)
-        local function neutralize_upvalues(fn)
-            if type(fn) ~= "function" then return false end
-            local done = false
-            if type(debug) == "table" and type(debug.getupvalue) == "function" then
-                for i = 1, 60 do
-                    local ok, name, val = pcall(debug.getupvalue, fn, i)
-                    if not ok or name == nil then break end
+        elseif type(debug) == "table" and type(debug.getupvalues) == "function" then
+            local ok, ups = pcall(debug.getupvalues, fn)
+            if ok and type(ups) == "table" then
+                for _, val in pairs(ups) do
                     if type(val) == "table" and type(val.fast_draw) == "boolean" then
                         pcall(function() val.fast_draw = false; val.no_fall_stun = false end)
-                        done = true
-                    end
-                end
-            elseif type(debug) == "table" and type(debug.getupvalues) == "function" then
-                local ok, ups = pcall(debug.getupvalues, fn)
-                if ok and type(ups) == "table" then
-                    for _, val in pairs(ups) do
-                        if type(val) == "table" and type(val.fast_draw) == "boolean" then
-                            pcall(function() val.fast_draw = false; val.no_fall_stun = false end)
-                            done = true
-                        end
+                        cleaned = true
                     end
                 end
             end
-            return done
         end
+        return cleaned
+    end
+
+    local function install_module_wrappers()
         pcall(function()
             local ctrl = LP:WaitForChild("PlayerScripts", 8):WaitForChild("Controllers", 8)
             local Stun = require(ctrl:WaitForChild("StunController", 8))
-            if not Stun._vny_v2 then
+            if Stun and not Stun._vny_v2 then
                 Stun._vny_wrap = true
                 local orig_apply = Stun.ApplyStun
-                neutralize_upvalues(orig_apply)
+                neutralize_old_upvalues(orig_apply)
                 Stun.ApplyStun = function(kind, ...)
-                    local cfg = live_cfg()
-                    if cfg.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
+                    if live_cfg().no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
                     return orig_apply(kind, ...)
                 end
                 local orig_sync = Stun.SyncServerDeadline
-                neutralize_upvalues(orig_sync)
+                neutralize_old_upvalues(orig_sync)
                 Stun.SyncServerDeadline = function(kind, ...)
-                    local cfg = live_cfg()
-                    if cfg.no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
+                    if live_cfg().no_fall_stun and type(kind) == "string" and kind:lower() == "fall" then return end
                     return orig_sync(kind, ...)
                 end
                 Stun._vny_v2 = true
             end
             local Fall = require(ctrl:WaitForChild("FallController", 8))
-            if not Fall._vny_v2 then
+            if Fall and not Fall._vny_v2 then
                 Fall._vny_wrap = true
                 local orig_fapply = Fall.ApplyStun
                 if orig_fapply then
-                    neutralize_upvalues(orig_fapply)
+                    neutralize_old_upvalues(orig_fapply)
                     Fall.ApplyStun = function(...)
-                        local cfg = live_cfg()
-                        if cfg.no_fall_stun then return end
+                        if live_cfg().no_fall_stun then return end
                         return orig_fapply(...)
                     end
                 end
@@ -6663,17 +6030,15 @@ do
             end
         end)
         pcall(function()
-            local _sh = game:GetService("ReplicatedStorage"):WaitForChild("Shared", 5)
-            local _cr = _sh and _sh:WaitForChild("CombatRecovery", 5)
-            local CR = _cr and require(_cr)
-            if not CR then return end
-            if not CR._vny_v2 then
+            local shared = game:GetService("ReplicatedStorage"):WaitForChild("Shared", 5)
+            local cr_mod = shared and shared:WaitForChild("CombatRecovery", 5)
+            local CR = cr_mod and require(cr_mod)
+            if CR and not CR._vny_v2 then
                 CR._vny_wrap = true
                 local orig_begin = CR.Begin
-                neutralize_upvalues(orig_begin)
+                neutralize_old_upvalues(orig_begin)
                 CR.Begin = function(store, name, opts)
-                    local cfg = live_cfg()
-                    if cfg.fast_draw and name == "DRAW_ENDLAG" then
+                    if live_cfg().fast_draw and name == "DRAW_ENDLAG" then
                         local now = workspace:GetServerTimeNow()
                         return { attack = now, block = now, dodge = now }
                     end
@@ -6703,7 +6068,7 @@ do
         local anim = hum and hum:FindFirstChildOfClass("Animator")
         if not anim then return end
         local ok, trs = pcall(anim.GetPlayingAnimationTracks, anim)
-        if not ok or not trs then return end
+        if not ok or type(trs) ~= "table" then return end
         for _, tr in ipairs(trs) do
             if tr.Animation and tr.Animation.AnimationId == aid then
                 if C.fast_draw then
@@ -6747,12 +6112,39 @@ do
     local SKIN_WEAPON_ORDER = { "Katana", "Naginata", "Pistol" }
     local PISTOL_DISPLAY = "pistol (devs add it back!!!)"
 
+    local function get_available_skins()
+        local out = {}
+        pcall(function()
+            local rs = game:GetService("ReplicatedStorage")
+            local weapons = rs:FindFirstChild("Weapons")
+            local skins = weapons and weapons:FindFirstChild("Skins")
+            if not skins then return end
+            for _, wf in ipairs(skins:GetChildren()) do
+                if wf:IsA("Folder") then
+                    local list = {}
+                    for _, rig in ipairs(wf:GetChildren()) do
+                        if rig:IsA("Model") and type(rig.Name) == "string" and rig.Name:match("Rig$") then
+                            list[#list + 1] = (rig.Name:gsub("Rig$", ""))
+                        end
+                    end
+                    if #list > 0 then
+                        table.sort(list)
+                        out[#out + 1] = { weapon = wf.Name, skins = list }
+                    end
+                end
+            end
+            table.sort(out, function(a, b) return a.weapon < b.weapon end)
+        end)
+        return out
+    end
+    _vny_extras.get_available_skins = get_available_skins
+
     local function get_skin_catalog()
         local out = {}
-        local RS = game:GetService("ReplicatedStorage")
+        local rs = game:GetService("ReplicatedStorage")
         local rigs_root = nil
         pcall(function()
-            local wroot = RS:WaitForChild("Weapons", 5)
+            local wroot = rs:WaitForChild("Weapons", 5)
             if wroot then rigs_root = wroot:FindFirstChild("Skins") end
         end)
         local function has_rig(weapon, skin)
@@ -6762,14 +6154,12 @@ do
             return f ~= nil and f:FindFirstChild(tostring(skin) .. "Rig") ~= nil
         end
         local ok_wd, WD = pcall(function()
-            local wdm = RS:WaitForChild("WeaponData", 5)
+            local wdm = rs:WaitForChild("WeaponData", 5)
             return wdm and require(wdm)
         end)
         for _, w in ipairs(SKIN_WEAPON_ORDER) do
             local wd = nil
-            if ok_wd and WD and WD.GetWeapon then
-                pcall(function() wd = WD.GetWeapon(w) end)
-            end
+            if ok_wd and WD and WD.GetWeapon then pcall(function() wd = WD.GetWeapon(w) end) end
             local skins = {}
             if wd and type(wd.Skins) == "table" then
                 for sk, info in pairs(wd.Skins) do
@@ -6815,10 +6205,7 @@ do
             return entry.skins[1]
         end
         local function refresh_headers()
-            for _, h in ipairs(headers) do
-                local sk = selected_skin(h.entry)
-                h.sel_lbl.Text = sk.name
-            end
+            for _, h in ipairs(headers) do h.sel_lbl.Text = selected_skin(h.entry).name end
         end
         local function refresh_rows(entry, rows)
             local cur = spick[entry.weapon] or "default"
@@ -6908,15 +6295,12 @@ do
             refresh_rows(entry, rows)
             headers[#headers + 1] = { entry = entry, panel = panel, arrow = arrow, sel_lbl = sel_lbl }
             hbtn.MouseButton1Click:Connect(function()
-                local will_open = not panel.Visible
+                local open = not panel.Visible
                 for _, other in ipairs(headers) do
                     other.panel.Visible = false
                     other.arrow.Text = ">"
                 end
-                if will_open then
-                    panel.Visible = true
-                    arrow.Text = "v"
-                end
+                if open then panel.Visible = true; arrow.Text = "v" end
             end)
         end
         refresh_headers()
@@ -6930,12 +6314,15 @@ do
     end
 
     task.spawn(function()
-        setup_client_extras()
+        publish_live_cfg()
+        install_module_wrappers()
     end)
     task.spawn(function()
         while S.running do
+            publish_live_cfg()
             pcall(function()
-                if C.skin_changer then tick_skin()
+                if C.skin_changer then
+                    tick_skin()
                 elseif _vny_extras.skin_restore then
                     _vny_extras.skin_restore = false
                     tick_skin()
@@ -7425,7 +6812,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.73 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.74 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -7998,21 +7385,18 @@ S.conns.keys = UIS.InputBegan:Connect(function(input, gpe)
     end
 end)
 
------------- parry zone ESP (Drawing API — ground-projected 3D) ------------
--- primary renderer: executor Drawing API (Line objects)
--- fallback renderer: ScreenGui frame-lines using the same world-projection math
--- per-segment visibility uses camera depth only (never hides the whole arc when
--- part of it is off-screen) and projection refreshes every frame (no dirty-check),
--- so camera rotation tracks with zero lag.
+------------ parry zone ESP (v5.74 rewrite, Drawing API with GUI fallback) ------------
+-- Ground-projected 210 degree guard arc (block arc = CombatConfig.BLOCK_ARC_DEGREES)
+-- at 8 studs. Drawing lines when the executor supports them, ScreenGui frame-lines
+-- otherwise. Segment visibility follows camera depth per segment.
 do
     local ZONE_R = 8
-    local N = ZONE_ARC_SEGS
+    local SEGMENTS = ZONE_ARC_SEGS
     local HALF_ARC = ZONE_HALF_ARC
-    local ZONE_GUI_THICK = 1.5
-    local ZONE_INSET = Vector2.new(0, 0)
-    pcall(function() ZONE_INSET = game:GetService("GuiService"):GetGuiInset() end)
+    local THICKNESS = 1.5
+    local inset = Vector2.new(0, 0)
+    pcall(function() inset = game:GetService("GuiService"):GetGuiInset() end)
 
-    -- probe Drawing safely: some executors lack Line or the Remove method
     local drawing_ok = false
     if Drawing and type(Drawing.new) == "function" then
         drawing_ok = pcall(function()
@@ -8021,125 +7405,109 @@ do
         end)
     end
 
-    local render_mode = "gui"
-    local zone_lines = {}
-    local zone_sg = nil
+    local mode = "gui"
+    local lines = {}
+    local fallback_gui = nil
 
     if drawing_ok then
         local built = pcall(function()
-            for i = 1, N + 2 do
-                local l = Drawing.new("Line")
-                l.Color = Color3.fromRGB(255, 255, 255)
-                l.Thickness = 1
-                l.Transparency = 0.7
-                l.Visible = false
-                zone_drawings[i] = l
-                zone_lines[i] = l
+            for i = 1, SEGMENTS + 2 do
+                local line = Drawing.new("Line")
+                line.Color = Color3.fromRGB(255, 255, 255)
+                line.Thickness = 1
+                line.Transparency = 0.7
+                line.Visible = false
+                zone_drawings[i] = line
+                lines[i] = line
             end
         end)
-        if built and zone_lines[1] then
-            render_mode = "drawing"
+        if built and lines[1] then
+            mode = "drawing"
         else
-            for i = 1, N + 2 do
+            for i = 1, SEGMENTS + 2 do
                 local old = zone_drawings[i]
                 zone_drawings[i] = nil
                 if old then pcall(function() old:Remove() end) end
             end
-            zone_lines = {}
+            lines = {}
         end
     end
 
-    if render_mode ~= "drawing" then
-        -- Drawing unavailable or property assignment failed -> ScreenGui frame lines
-        zone_lines = {}
+    if mode ~= "drawing" then
         pcall(function()
-            zone_sg = Instance.new("ScreenGui")
-            zone_sg.Name = "VNY_DZ"
-            zone_sg.ResetOnSpawn = false
-            zone_sg.IgnoreGuiInset = true
-            zone_sg.DisplayOrder = 9999
-            zone_sg.Parent = gui_parent or game:GetService("CoreGui")
-            for i = 1, N + 2 do
-                local f = Instance.new("Frame")
-                f.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-                f.BackgroundTransparency = 0.3
-                f.BorderSizePixel = 0
-                f.AnchorPoint = Vector2.new(0, 0.5)
-                f.Visible = false
-                f.ZIndex = 9999
-                f.Parent = zone_sg
-                zone_lines[i] = f
-                zone_drawings[i] = f
+            fallback_gui = Instance.new("ScreenGui")
+            fallback_gui.Name = "VNY_DZ"
+            fallback_gui.ResetOnSpawn = false
+            fallback_gui.IgnoreGuiInset = true
+            fallback_gui.DisplayOrder = 9999
+            fallback_gui.Parent = gui_parent or game:GetService("CoreGui")
+            for i = 1, SEGMENTS + 2 do
+                local frame = Instance.new("Frame")
+                frame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+                frame.BackgroundTransparency = 0.3
+                frame.BorderSizePixel = 0
+                frame.AnchorPoint = Vector2.new(0, 0.5)
+                frame.Visible = false
+                frame.ZIndex = 9999
+                frame.Parent = fallback_gui
+                lines[i] = frame
+                zone_drawings[i] = frame
             end
         end)
     end
 
-    local function zone_hide(i)
-        local l = zone_lines[i]
+    local function hide_segment(i)
+        local l = lines[i]
         if l then l.Visible = false end
     end
-
-    local function zone_hide_all()
-        for i = 1, N + 2 do zone_hide(i) end
+    local function hide_all()
+        for i = 1, SEGMENTS + 2 do hide_segment(i) end
     end
-
-    local function zone_draw_seg(i, p1, p2)
-        local l = zone_lines[i]
+    local function draw_segment(i, a, b)
+        local l = lines[i]
         if not l then return end
-        if render_mode == "drawing" then
-            l.From = p1
-            l.To = p2
-            l.Visible = true
+        if mode == "drawing" then
+            l.From = a; l.To = b; l.Visible = true
         else
-            local dx = p2.X - p1.X
-            local dy = p2.Y - p1.Y
+            local dx, dy = b.X - a.X, b.Y - a.Y
             local len = math.sqrt(dx * dx + dy * dy)
-            if len < 0.75 then
-                l.Visible = false
-                return
-            end
-            l.Size = UDim2.new(0, math.ceil(len), 0, ZONE_GUI_THICK)
-            l.Position = UDim2.new(0, p1.X, 0, p1.Y)
+            if len < 0.75 then l.Visible = false; return end
+            l.Size = UDim2.new(0, math.ceil(len), 0, THICKNESS)
+            l.Position = UDim2.new(0, a.X, 0, a.Y)
             l.Rotation = math.deg(math.atan2(dy, dx))
             l.Visible = true
         end
     end
 
-    local function zone_render()
-        local my_char = LP.Character
-        local root = my_char and my_char:FindFirstChild("HumanoidRootPart")
+    local function render_zone()
+        local ch = LP.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
         local cam = workspace.CurrentCamera
         if not (C.parry_zone and C.parry_on and not S.pvp_safe and root and cam) then
-            zone_hide_all()
-            return
+            hide_all(); return
         end
-
         local cf = root.CFrame
         local pos = cf.Position
         local foot_y = pos.Y - 1.5
         local look = cf.LookVector
         local fwd = Vector3.new(look.X, 0, look.Z)
-        if fwd.Magnitude < 0.01 then
-            zone_hide_all()
-            return
-        end
+        if fwd.Magnitude < 0.01 then hide_all(); return end
         fwd = fwd.Unit
         local base_angle = math.atan2(fwd.X, fwd.Z)
-
-        local ground_center = Vector3.new(pos.X, foot_y, pos.Z)
-        local cs = cam:WorldToViewportPoint(ground_center)
-        local center2d = Vector2.new(cs.X, cs.Y) + ZONE_INSET
+        local center_w = Vector3.new(pos.X, foot_y, pos.Z)
+        local cs = cam:WorldToViewportPoint(center_w)
+        local center_2d = Vector2.new(cs.X, cs.Y) + inset
         local center_front = (cs.Z or 0) > 0.05
 
         local pts = {}
         local front = {}
         local first_front, last_front = nil, nil
-        for i = 0, N do
-            local a = base_angle + (-HALF_ARC + (2 * HALF_ARC * i / N))
-            local wx = ground_center.X + math.sin(a) * ZONE_R
-            local wz = ground_center.Z + math.cos(a) * ZONE_R
+        for i = 0, SEGMENTS do
+            local ang = base_angle + (-HALF_ARC + (2 * HALF_ARC * i / SEGMENTS))
+            local wx = center_w.X + math.sin(ang) * ZONE_R
+            local wz = center_w.Z + math.cos(ang) * ZONE_R
             local sp = cam:WorldToViewportPoint(Vector3.new(wx, foot_y, wz))
-            pts[i] = Vector2.new(sp.X, sp.Y) + ZONE_INSET
+            pts[i] = Vector2.new(sp.X, sp.Y) + inset
             local is_front = (sp.Z or 0) > 0.05
             front[i] = is_front
             if is_front then
@@ -8147,176 +7515,104 @@ do
                 last_front = i
             end
         end
-
-        if not first_front then
-            zone_hide_all()
-            return
+        if not first_front then hide_all(); return end
+        for i = 1, SEGMENTS do
+            if front[i - 1] and front[i] then draw_segment(i, pts[i - 1], pts[i])
+            else hide_segment(i) end
         end
-
-        for i = 1, N do
-            if front[i - 1] and front[i] then
-                zone_draw_seg(i, pts[i - 1], pts[i])
-            else
-                zone_hide(i)
-            end
-        end
-
         if center_front then
-            zone_draw_seg(N + 1, center2d, pts[first_front])
-            zone_draw_seg(N + 2, center2d, pts[last_front])
+            draw_segment(SEGMENTS + 1, center_2d, pts[first_front])
+            draw_segment(SEGMENTS + 2, center_2d, pts[last_front])
         else
-            zone_hide(N + 1)
-            zone_hide(N + 2)
+            hide_segment(SEGMENTS + 1)
+            hide_segment(SEGMENTS + 2)
         end
     end
 
-    S.conns.zone = RunService.RenderStepped:Connect(zone_render)
+    S.conns.zone = RunService.RenderStepped:Connect(render_zone)
 end
 
------------- resurgence event watcher ------------
+------------ resurgence event watcher + exhaustion/kill trackers (v5.74 rewrite) ------------
 do
-    local RS = game:GetService("ReplicatedStorage")
-    local cr = RS:FindFirstChild("CombatRemotes")
-    if cr then
-        -- listen to ResurgenceStatus for event state
-        local status_re = cr:FindFirstChild("ResurgenceStatus")
-        if status_re then
-            S.conns.resurgence_status = status_re.OnClientEvent:Connect(function(...)
-                local args = {...}
-                dbg("RESURGENCE STATUS: " .. table.concat(
-                    (function() local t={}; for _,v in ipairs(args) do t[#t+1]=tostring(v) end; return t end)(),
-                    ", "
-                ))
-                -- ResurgenceStatus payload is a table { Remaining = alive, Silent, DeathPosition }
-                if type(args[1]) == "table" then
-                    if type(args[1].Remaining) == "number" then S.resurgence_alive = args[1].Remaining end
-                    if args[1].Phase then S.resurgence_phase = tostring(args[1].Phase) end
-                elseif type(args[1]) == "string" then
-                    S.resurgence_status = args[1]:upper()
-                    S.resurgence_active = S.resurgence_status ~= "WAITING" and S.resurgence_status ~= "ENDED"
-                end
-                if type(args[2]) == "number" then
-                    S.resurgence_alive = args[2]
-                end
-            end)
-        end
-        -- listen to ResurgencePhaseChanged
-        local phase_re = cr:FindFirstChild("ResurgencePhaseChanged")
-        if phase_re then
-            S.conns.resurgence_phase = phase_re.OnClientEvent:Connect(function(...)
-                local args = {...}
-                dbg("RESURGENCE PHASE: " .. table.concat(
-                    (function() local t={}; for _,v in ipairs(args) do t[#t+1]=tostring(v) end; return t end)(),
-                    ", "
-                ))
-                if type(args[1]) == "string" then
-                    S.resurgence_phase = args[1]
-                end
-            end)
-        end
-        -- listen to ResurgenceIntro (event starting)
-        local intro_re = cr:FindFirstChild("ResurgenceIntro")
-        if intro_re then
-            S.conns.resurgence_intro = intro_re.OnClientEvent:Connect(function()
-                dbg("RESURGENCE: event starting!")
-                S.resurgence_active = true
-                S.resurgence_status = "STARTING"
-            end)
-        end
-        -- listen to ResurgenceEnded
-        local ended_re = cr:FindFirstChild("ResurgenceEnded")
-        if ended_re then
-            S.conns.resurgence_ended = ended_re.OnClientEvent:Connect(function()
-                dbg("RESURGENCE: event ended!")
-                S.resurgence_active = false
-                S.resurgence_status = "ENDED"
-                S.last_resurgence_end = tick()
-            end)
-        end
-        -- listen to ResurgenceZoneWarning
-        local zone_re = cr:FindFirstChild("ResurgenceZoneWarning")
-        if zone_re then
-            S.conns.resurgence_zone = zone_re.OnClientEvent:Connect(function(...)
-                local args = {...}
-                dbg("RESURGENCE ZONE WARNING: " .. table.concat(
-                    (function() local t={}; for _,v in ipairs(args) do t[#t+1]=tostring(v) end; return t end)(),
-                    ", "
-                ))
-            end)
-        end
-        -- listen to ResurgencePlayerGhosted (someone eliminated)
-        local ghost_re = cr:FindFirstChild("ResurgencePlayerGhosted")
-        if ghost_re then
-            S.conns.resurgence_ghost = ghost_re.OnClientEvent:Connect(function(...)
-                local args = {...}
-                dbg("RESURGENCE GHOSTED: " .. table.concat(
-                    (function() local t={}; for _,v in ipairs(args) do t[#t+1]=tostring(v) end; return t end)(),
-                    ", "
-                ))
-                if type(args[1]) == "number" then
-                    S.resurgence_alive = args[1]
-                end
-            end)
-        end
-        -- live phase attribute (authoritative server state)
-        pcall(function()
-            local RSs = game:GetService("ReplicatedStorage")
-            local function sync_phase()
-                local ph = RSs:GetAttribute("ResurgencePhase")
-                if ph ~= nil then
-                    S.resurgence_phase = tostring(ph)
-                    S.resurgence_active = tostring(ph) ~= "IDLE" and tostring(ph) ~= "DORMANT" and tostring(ph) ~= "RESET"
-                end
-            end
-            sync_phase()
-            S.conns.resurgence_attr = RSs:GetAttributeChangedSignal("ResurgencePhase"):Connect(sync_phase)
-        end)
-        -- exhaustion tracking (own + enemy posture)
-        local exhaust_re = cr:FindFirstChild("ExhaustionChanged")
-        if exhaust_re then
-            S.conns.my_exhaustion = exhaust_re.OnClientEvent:Connect(function(val)
-                if type(val) == "number" then
-                    S.my_exhaustion = val
-                end
-            end)
-            dbg("exhaustion listener: connected")
-        end
-        local enemy_exhaust_re = cr:FindFirstChild("EnemyExhaustionChanged")
-        if enemy_exhaust_re then
-            S.conns.enemy_exhaustion = enemy_exhaust_re.OnClientEvent:Connect(function(...)
-                local args = {...}
-                -- format: (player, value) or (playerName, value)
-                local name, val
-                if typeof(args[1]) == "Instance" and args[1]:IsA("Player") then
-                    name = args[1].Name; val = args[2]
-                elseif type(args[1]) == "string" and type(args[2]) == "number" then
-                    name = args[1]; val = args[2]
-                elseif typeof(args[1]) == "Instance" and args[1]:IsA("Model") then
-                    name = args[1].Name; val = args[2]
-                end
-                if name and type(val) == "number" then
-                    S.enemy_exhaustion[name] = val
-                end
-                dbg(fmt("enemy exhaust: %s = %s", tostring(args[1]), tostring(args[2])))
-            end)
-            dbg("enemy exhaustion listener: connected")
-        end
+    local rs = game:GetService("ReplicatedStorage")
+    local cr = rs:FindFirstChild("CombatRemotes")
+    if not cr then return end
 
-        -- kill tracking: count kills via PlayerKilled event
-        -- KILL_CHARGE (25) is a server-side session counter we can't read directly
-        -- we count kills since join — can't know pre-join kills
-        local killed_re = cr:FindFirstChild("PlayerKilled")
-        if killed_re then
-            S.conns.kill_track = killed_re.OnClientEvent:Connect(function(...)
-                S.server_kills += 1
-                dbg("kills since join: " .. S.server_kills)
-            end)
+    local function connect(name, key, fn)
+        local remote = cr:FindFirstChild(name)
+        if remote and remote.IsA and remote:IsA("RemoteEvent") then
+            S.conns[key] = remote.OnClientEvent:Connect(fn)
         end
-
-        print("[vny] resurgence + exhaustion + kill watcher: connected")
-    else
-        print("[vny] resurgence watcher: CombatRemotes not found")
     end
+
+    connect("ResurgenceStatus", "resurgence_status", function(...)
+        local args = { ... }
+        if type(args[1]) == "table" then
+            if type(args[1].Remaining) == "number" then S.resurgence_alive = args[1].Remaining end
+            if args[1].Phase then S.resurgence_phase = tostring(args[1].Phase) end
+        elseif type(args[1]) == "string" then
+            S.resurgence_status = args[1]:upper()
+            S.resurgence_active = S.resurgence_status ~= "WAITING" and S.resurgence_status ~= "ENDED"
+        end
+        if type(args[2]) == "number" then S.resurgence_alive = args[2] end
+    end)
+
+    connect("ResurgencePhaseChanged", "resurgence_phase", function(...)
+        local first = select(1, ...)
+        if type(first) == "string" then S.resurgence_phase = first end
+    end)
+
+    connect("ResurgenceIntro", "resurgence_intro", function()
+        S.resurgence_active = true
+        S.resurgence_status = "STARTING"
+    end)
+
+    connect("ResurgenceEnded", "resurgence_ended", function()
+        S.resurgence_active = false
+        S.resurgence_status = "ENDED"
+        S.last_resurgence_end = tick()
+    end)
+
+    connect("ResurgencePlayerGhosted", "resurgence_ghost", function(...)
+        local first = select(1, ...)
+        if type(first) == "number" then S.resurgence_alive = first end
+    end)
+
+    -- authoritative live phase attribute
+    pcall(function()
+        local function sync_phase()
+            local ph = rs:GetAttribute("ResurgencePhase")
+            if ph ~= nil then
+                S.resurgence_phase = tostring(ph)
+                local up = tostring(ph):upper()
+                S.resurgence_active = up ~= "IDLE" and up ~= "DORMANT" and up ~= "RESET"
+            end
+        end
+        sync_phase()
+        S.conns.resurgence_attr = rs:GetAttributeChangedSignal("ResurgencePhase"):Connect(sync_phase)
+    end)
+
+    connect("ExhaustionChanged", "my_exhaustion", function(val)
+        if type(val) == "number" then S.my_exhaustion = val end
+    end)
+
+    connect("EnemyExhaustionChanged", "enemy_exhaustion", function(...)
+        local args = { ... }
+        local name, val
+        local t1 = typeof and typeof(args[1]) or type(args[1])
+        if t1 == "Instance" and args[1]:IsA("Player") then
+            name, val = args[1].Name, args[2]
+        elseif type(args[1]) == "string" and type(args[2]) == "number" then
+            name, val = args[1], args[2]
+        elseif t1 == "Instance" and args[1]:IsA("Model") then
+            name, val = args[1].Name, args[2]
+        end
+        if name and type(val) == "number" then S.enemy_exhaustion[name] = val end
+    end)
+
+    connect("PlayerKilled", "kill_track", function()
+        S.server_kills = (S.server_kills or 0) + 1
+    end)
 end
 
 ------------ mobile menu builder (landscape, touch-first, 3 tabs) ------------
@@ -8813,7 +8109,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.73 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.74 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8911,32 +8207,21 @@ else
 end
 print("[vny] menu built OK | mobile=" .. tostring(_isMobile))
 
------------- feature HUD + pit info HUD ------------
-
+------------ feature HUD + pit info HUD (v5.74 rewrite) ------------
 local hud_pg = LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui", 5)
 local HUD_GREEN = "#50be55"
-
--- Hardcoded default HUD layout (reference capture: 1920x1080 -> FEATURE x=1592 y=120 | PIT x=1291 y=-27).
--- Desktop scales the reference to the live viewport; mobile uses safe top offsets below the
--- Roblox top bar (left feature list + top-center pit info, clear of touch controls/hotbar).
 local HUD_DEFAULT_DESKTOP = { ref_w = 1920, ref_h = 1080, feat_x = 1592, feat_y = 120, pit_x = 1291, pit_y = -27 }
-local HUD_DEFAULT_MOBILE  = { feat_x = 8, feat_y = 64, pit_y = 8 }
-local HUD_POS = nil  -- runtime positions (defaults above); dragging while menu is open updates this
-
--- find a game GUI element by text keyword, return its outermost Frame container
-
--- cached game panel refs + re-check timer
+local HUD_DEFAULT_MOBILE = { feat_x = 8, feat_y = 64, pit_y = 8 }
+local HUD_POS = nil
 local _gui_inset = Vector2.new(0, 0)
 pcall(function() _gui_inset = game:GetService("GuiService"):GetGuiInset() end)
 
-local function make_hud_label(name, parent_gui, scale_key, align, default_x, default_y)
+local function make_hud_label(name, parent_gui, scale_key, align, x, y)
     local ts = C[scale_key]
-
-    -- shadow label (behind main, offset right+down)
     local shadow = Instance.new("TextLabel")
     shadow.Name = name .. "_Shadow"
     shadow.Size = UDim2.new(0, 300, 0, 200)
-    shadow.Position = UDim2.new(0, default_x + 1, 0, default_y + 1)
+    shadow.Position = UDim2.new(0, x + 1, 0, y + 1)
     shadow.BackgroundTransparency = 1
     shadow.TextSize = ts
     shadow.Font = Enum.Font.GothamMedium
@@ -8949,11 +8234,10 @@ local function make_hud_label(name, parent_gui, scale_key, align, default_x, def
     shadow.ZIndex = 1
     shadow.Parent = parent_gui
 
-    -- main label (on top)
     local lbl = Instance.new("TextLabel")
     lbl.Name = name
     lbl.Size = UDim2.new(0, 300, 0, 200)
-    lbl.Position = UDim2.new(0, default_x, 0, default_y)
+    lbl.Position = UDim2.new(0, x, 0, y)
     lbl.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
     lbl.BackgroundTransparency = 1
     lbl.TextSize = ts
@@ -8968,50 +8252,183 @@ local function make_hud_label(name, parent_gui, scale_key, align, default_x, def
     lbl.ZIndex = 2
     lbl.Parent = parent_gui
 
-    -- scroll to resize text
-    lbl.InputChanged:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseWheel and S.menu_open then
-            ts = math.clamp(ts + i.Position.Z, 8, 18)
-            C[scale_key] = ts; lbl.TextSize = ts; shadow.TextSize = ts
+    lbl.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseWheel and S.menu_open then
+            ts = math.clamp(ts + input.Position.Z, 8, 18)
+            C[scale_key] = ts
+            lbl.TextSize = ts
+            shadow.TextSize = ts
             pcall(save_config, C)
         end
     end)
-
     return lbl, shadow
 end
 
--- reposition a HUD label pair
 local function set_hud_pos(lbl, shadow, x, y)
     lbl.Position = UDim2.new(0, x, 0, y)
     shadow.Position = UDim2.new(0, x + 1, 0, y + 1)
 end
 
+local function attach_dragging(lbl, shadow, x_key, y_key, vp)
+    lbl.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+    local dragging, start_pos, start_input = false, nil, nil
+    lbl.InputBegan:Connect(function(input)
+        if not S.menu_open then return end
+        local ut = input.UserInputType
+        if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
+            dragging = true
+            start_input = Vector2.new(input.Position.X, input.Position.Y)
+            start_pos = Vector2.new(lbl.Position.X.Offset, lbl.Position.Y.Offset)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        local ut = input.UserInputType
+        if ut ~= Enum.UserInputType.MouseMovement and ut ~= Enum.UserInputType.Touch then return end
+        local nx = math.clamp(math.floor(start_pos.X + (input.Position.X - start_input.X) + 0.5), -300, math.floor(vp.X) + 300)
+        local ny = math.clamp(math.floor(start_pos.Y + (input.Position.Y - start_input.Y) + 0.5), -50, math.floor(vp.Y) - 10)
+        HUD_POS[x_key] = nx
+        HUD_POS[y_key] = ny
+        set_hud_pos(lbl, shadow, nx, ny)
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if not dragging then return end
+        local ut = input.UserInputType
+        if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then dragging = false end
+    end)
+end
+
+local function feature_lines()
+    local lines, plain = {}, {}
+    local function add(text, active)
+        if active then
+            lines[#lines + 1] = '<font color="' .. HUD_GREEN .. '">' .. text .. '</font>'
+            plain[#plain + 1] = text
+        end
+    end
+    add("Auto Parry", C.parry_on)
+    if C.parry_on then
+        add("NPC Parry", C.npc_parry)
+        add("Zombie Parry", C.zombie_parry)
+    end
+    if not C.parry_on then
+        lines[#lines + 1] = '<font color="#e5484d">Parry OFF: toggle disabled</font>'
+        plain[#plain + 1] = "Parry OFF: toggle disabled"
+    elseif S.pvp_safe then
+        lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
+        plain[#plain + 1] = "Parry OFF: safe zone"
+    elseif G and G.input_fail_at and (not G.input_ok_at or G.input_fail_at > G.input_ok_at) then
+        lines[#lines + 1] = '<font color="#e5484d">Parry OFF: input unavailable</font>'
+        plain[#plain + 1] = "Parry OFF: input unavailable"
+    else
+        local drawn = true
+        pcall(function() drawn = not is_weapon_sheathed() end)
+        if not drawn then
+            lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: weapon sheathed</font>'
+            plain[#plain + 1] = "Parry OFF: weapon sheathed"
+        end
+    end
+    add("Auto Dodge", C.dodge_on)
+    add("Auto Unsheathe", C.auto_unsheathe)
+    add("Auto Collect", C.auto_collect)
+    add("ignore fragment weight", C.ignore_fragment_weight)
+    add("Auto Counter", C.auto_counter)
+    if C.auto_counter then
+        add("Smart Counter", C.smart_counter)
+        add("Fast Strike", C.fast_strike)
+    end
+    add("Face", C.face_enemy)
+    add("Instant", C.instant_face)
+    add("ESP", C.esp_on)
+    add("Anti-Feint", C.anti_feint)
+    if C.dodge_on and C.guard_dodge then
+        local txt = fmt("Guard-Dodge (%d%%/%d%%)", S.my_exhaustion, C.guard_dodge_pct)
+        lines[#lines + 1] = '<font color="' .. HUD_GREEN .. '">' .. txt .. '</font>'
+        plain[#plain + 1] = txt
+    end
+    add("Combo Predict", C.combo_predict)
+    if C.esp_on and C.matchup_overlay then
+        local wep = S.my_weapon ~= "?" and S.my_weapon or "detecting..."
+        local txt = fmt("Weapon: %s", wep)
+        lines[#lines + 1] = '<font color="' .. HUD_GREEN .. '">' .. txt .. '</font>'
+        plain[#plain + 1] = txt
+    end
+    add("Skin Changer", C.skin_changer)
+    add("No Fall Stun", C.no_fall_stun)
+    add("Faster Draw", C.fast_draw)
+    local path = G and G.path_good
+    local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
+    local vline = string.format("VNY v5.74 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
+    plain[#plain + 1] = vline
+    return lines, plain
+end
+
+local function pit_lines()
+    local lines, plain = {}, {}
+    local mi = classify_pit_mode(S.arena_mode)
+    local phase = pit_status_suffix()
+    local in_pit = S.in_arena or S.in_arena_building
+    if in_pit then
+        if mi then
+            lines[#lines + 1] = '<font color="' .. mi.color .. '">' .. mi.full .. '</font>'
+            plain[#plain + 1] = mi.full
+        elseif S.in_arena_building then
+            lines[#lines + 1] = '<font color="#e5484d">Pit</font>'
+            plain[#plain + 1] = "Pit"
+        end
+        if phase ~= "" then
+            lines[#lines + 1] = '<font color="#d0d0d0">' .. phase .. '</font>'
+            plain[#plain + 1] = phase
+        end
+        if S.in_arena then
+            if S.arena_opp then
+                local n = 0
+                for _ in pairs(S.arena_fighters) do n = n + 1 end
+                local extra = n > 1 and (" +" .. (n - 1)) or ""
+                lines[#lines + 1] = '<font color="#e5484d">vs ' .. S.arena_opp.Name .. extra .. '</font>'
+                plain[#plain + 1] = "vs " .. S.arena_opp.Name .. extra
+            end
+        elseif next(S.arena_fighters) then
+            local names = {}
+            for char in pairs(S.arena_fighters) do
+                if char and char.Parent then names[#names + 1] = char.Name end
+            end
+            if #names >= 2 then
+                local extra = #names > 2 and (" +" .. (#names - 2)) or ""
+                lines[#lines + 1] = '<font color="#b5b5b5">' .. names[1] .. ' vs ' .. names[2] .. extra .. '</font>'
+                plain[#plain + 1] = names[1] .. " vs " .. names[2] .. extra
+            elseif #names == 1 then
+                lines[#lines + 1] = '<font color="#b5b5b5">' .. names[1] .. ' fighting</font>'
+                plain[#plain + 1] = names[1] .. " fighting"
+            end
+            lines[#lines + 1] = '<font color="#666666">spectating</font>'
+            plain[#plain + 1] = "spectating"
+        elseif S.in_arena_building then
+            lines[#lines + 1] = '<font color="#666666">in pit</font>'
+            plain[#plain + 1] = "in pit"
+        end
+    end
+    return lines, plain, in_pit
+end
+
 build_hud = function()
-    -- destroy old HUDs
     pcall(function() if S.hud_gui then S.hud_gui:Destroy() end end)
     pcall(function() if S.arena_hud_gui then S.arena_hud_gui:Destroy() end end)
-    -- also clean orphans
     if hud_pg then
         pcall(function()
-            local old1 = hud_pg:FindFirstChild("RHud")
-            if old1 then old1:Destroy() end
-            local old2 = hud_pg:FindFirstChild("RArenaHud")
-            if old2 then old2:Destroy() end
+            local a = hud_pg:FindFirstChild("RHud"); if a then a:Destroy() end
+            local b = hud_pg:FindFirstChild("RArenaHud"); if b then b:Destroy() end
         end)
     end
-    -- also check gethui
     pcall(function()
-        local old1 = gui_parent:FindFirstChild("RHud")
-        if old1 then old1:Destroy() end
-        local old2 = gui_parent:FindFirstChild("RArenaHud")
-        if old2 then old2:Destroy() end
+        local a = gui_parent:FindFirstChild("RHud"); if a then a:Destroy() end
+        local b = gui_parent:FindFirstChild("RArenaHud"); if b then b:Destroy() end
     end)
 
-    local hud_target = hud_pg or gui_parent
+    local target = hud_pg or gui_parent
     local cam = workspace.CurrentCamera
     local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
-
-    ---------- hardcoded defaults (first build) ----------
     if not HUD_POS then
         if _isMobile then
             HUD_POS = {
@@ -9030,155 +8447,42 @@ build_hud = function()
         end
     end
 
-    ---------- feature list HUD (right-aligned text) ----------
     local feat_gui = Instance.new("ScreenGui")
-    feat_gui.Name = "RHud"
-    feat_gui.ResetOnSpawn = false
+    feat_gui.Name = "RHud"; feat_gui.ResetOnSpawn = false
     feat_gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    feat_gui.DisplayOrder = 1000
-    feat_gui.Enabled = true
-    feat_gui.Parent = hud_target
+    feat_gui.DisplayOrder = 1000; feat_gui.Enabled = true
+    feat_gui.Parent = target
     S.hud_gui = feat_gui
+    local feat_lbl, feat_shadow = make_hud_label("Features", feat_gui, "hud_scale", Enum.TextXAlignment.Right, HUD_POS.feat_x, HUD_POS.feat_y)
 
-    local feat_lbl, feat_shadow = make_hud_label("Features", feat_gui,
-        "hud_scale", Enum.TextXAlignment.Right,
-        HUD_POS.feat_x, HUD_POS.feat_y)
-
-    ---------- pit info HUD (centered) ----------
     local arena_gui = Instance.new("ScreenGui")
-    arena_gui.Name = "RArenaHud"
-    arena_gui.ResetOnSpawn = false
+    arena_gui.Name = "RArenaHud"; arena_gui.ResetOnSpawn = false
     arena_gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    arena_gui.DisplayOrder = 1001
-    arena_gui.Enabled = true
-    arena_gui.Parent = hud_target
+    arena_gui.DisplayOrder = 1001; arena_gui.Enabled = true
+    arena_gui.Parent = target
     S.arena_hud_gui = arena_gui
+    local arena_lbl, arena_shadow = make_hud_label("PitInfo", arena_gui, "arena_hud_scale", Enum.TextXAlignment.Center, HUD_POS.pit_x, HUD_POS.pit_y)
 
-    local arena_lbl, arena_shadow = make_hud_label("PitInfo", arena_gui,
-        "arena_hud_scale", Enum.TextXAlignment.Center,
-        HUD_POS.pit_x, HUD_POS.pit_y)
+    attach_dragging(feat_lbl, feat_shadow, "feat_x", "feat_y", vp)
+    attach_dragging(arena_lbl, arena_shadow, "pit_x", "pit_y", vp)
 
-    ---------- drag while menu is open (mouse + touch) ----------
-    local function make_draggable(lbl, shadow, x_key, y_key)
-        lbl.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
-        local dragging = false
-        local start_input, start_pos
-        lbl.InputBegan:Connect(function(input)
-            if not S.menu_open then return end
-            local ut = input.UserInputType
-            if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
-                dragging = true
-                start_input = Vector2.new(input.Position.X, input.Position.Y)
-                start_pos = Vector2.new(lbl.Position.X.Offset, lbl.Position.Y.Offset)
-            end
-        end)
-        -- global move/end events: keeps tracking even when the finger/mouse leaves the label
-        UIS.InputChanged:Connect(function(input)
-            if not dragging then return end
-            local ut = input.UserInputType
-            if ut ~= Enum.UserInputType.MouseMovement and ut ~= Enum.UserInputType.Touch then return end
-            local dx = input.Position.X - start_input.X
-            local dy = input.Position.Y - start_input.Y
-            local nx = math.clamp(math.floor(start_pos.X + dx + 0.5), -300, math.floor(vp.X) + 300)
-            local ny = math.clamp(math.floor(start_pos.Y + dy + 0.5), -50, math.floor(vp.Y) - 10)
-            HUD_POS[x_key] = nx
-            HUD_POS[y_key] = ny
-            set_hud_pos(lbl, shadow, nx, ny)
-        end)
-        UIS.InputEnded:Connect(function(input)
-            if not dragging then return end
-            local ut = input.UserInputType
-            if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end)
-    end
-    make_draggable(feat_lbl, feat_shadow, "feat_x", "feat_y")
-    make_draggable(arena_lbl, arena_shadow, "pit_x", "pit_y")
-
-    -- capture input only while the menu is open; closed = clicks/taps pass through
     task.spawn(function()
         while feat_gui and feat_gui.Parent and S.running do
             local on = S.menu_open and true or false
-            feat_lbl.Active = on
-            arena_lbl.Active = on
+            feat_lbl.Active = on; arena_lbl.Active = on
             feat_lbl.BackgroundTransparency = on and 0.55 or 1
             arena_lbl.BackgroundTransparency = on and 0.55 or 1
             task.wait(0.05)
         end
     end)
 
-    ---------- feature list update loop (0.5s, dirty-check) ----------
     local last_feat_rich = ""
     task.spawn(function()
         while feat_gui and feat_gui.Parent and S.running do
             local ok, err = pcall(function()
-                local lines = {}
-                local plain = {}
-                local g = HUD_GREEN
-                local function add(text, active)
-                    if active then
-                        lines[#lines + 1] = '<font color="' .. g .. '">' .. text .. '</font>'
-                        plain[#plain + 1] = text
-                    end
-                end
-                add("Auto Parry", C.parry_on)
-                if C.parry_on then
-                    add("NPC Parry", C.npc_parry)
-                    add("Zombie Parry", C.zombie_parry)
-                end
-                if not C.parry_on then
-                    lines[#lines + 1] = '<font color="#e5484d">Parry OFF: toggle disabled</font>'
-                    plain[#plain + 1] = "Parry OFF: toggle disabled"
-                elseif S.pvp_safe then
-                    lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: safe zone</font>'
-                    plain[#plain + 1] = "Parry OFF: safe zone"
-                elseif G and G.input_fail_at and (not G.input_ok_at or G.input_fail_at > G.input_ok_at) then
-                    lines[#lines + 1] = '<font color="#e5484d">Parry OFF: input unavailable</font>'
-                    plain[#plain + 1] = "Parry OFF: input unavailable"
-                else
-                    local wdrawn = true
-                    pcall(function() wdrawn = not is_weapon_sheathed() end)
-                    if wdrawn and WC then pcall(function() wdrawn = WC.IsWeaponDrawn() == true end) end
-                    if not wdrawn then
-                        lines[#lines + 1] = '<font color="#e5a50a">Parry OFF: weapon sheathed</font>'
-                        plain[#plain + 1] = "Parry OFF: weapon sheathed"
-                    end
-                end
-                add("Auto Dodge", C.dodge_on)
-                add("Auto Unsheathe", C.auto_unsheathe)
-                add("Auto Collect", C.auto_collect)
-                add("ignore fragment weight", C.ignore_fragment_weight)
-                add("Auto Counter", C.auto_counter)
-                if C.auto_counter then
-                    add("Smart Counter", C.smart_counter)
-                    add("Fast Strike", C.fast_strike)
-                end
-                add("Face", C.face_enemy)
-                add("Instant", C.instant_face)
-                add("ESP", C.esp_on)
-                add("Anti-Feint", C.anti_feint)
-                if C.dodge_on and C.guard_dodge then
-                    local ex_txt = fmt("Guard-Dodge (%d%%/%d%%)", S.my_exhaustion, C.guard_dodge_pct)
-                    lines[#lines + 1] = '<font color="' .. g .. '">' .. ex_txt .. '</font>'; plain[#plain + 1] = ex_txt
-                end
-                add("Combo Predict", C.combo_predict)
-                if C.esp_on and C.matchup_overlay then
-                    local wep = S.my_weapon ~= "?" and S.my_weapon or "detecting..."
-                    local wep_txt = fmt("Weapon: %s", wep)
-                    lines[#lines + 1] = '<font color="' .. g .. '">' .. wep_txt .. '</font>'; plain[#plain + 1] = wep_txt
-                end
-                add("Skin Changer", C.skin_changer)
-                add("No Fall Stun", C.no_fall_stun)
-                add("Faster Draw", C.fast_draw)
-                local _pv = G and G.path_good
-                local _lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-                local _vline = string.format("VNY v5.73 | %s | lead %+.0fms | bias %+.0fms", tostring(_pv or "probe"), _lead * 1000, (S.lead_bias or 0) * 1000)
-                lines[#lines + 1] = '<font color="#8a8f98">' .. _vline .. '</font>'
-                plain[#plain + 1] = _vline
+                local lines, plain = feature_lines()
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
-                -- only update GUI text when content changed
                 if rich ~= last_feat_rich then
                     feat_lbl.Text = rich
                     feat_shadow.Text = table.concat(plain, "\n")
@@ -9191,63 +8495,17 @@ build_hud = function()
         end
     end)
 
-    ---------- pit info update loop (1.0s, dirty-check) ----------
-    local last_arena_rich = ""
+    local last_pit_rich = ""
     task.spawn(function()
         while arena_gui and arena_gui.Parent and S.running do
             local ok, err = pcall(function()
-                local lines = {}
-                local plain = {}
-                local mi = classify_pit_mode(S.arena_mode)
-                local phase = pit_status_suffix()
-                local in_pit = S.in_arena or S.in_arena_building
-                if in_pit then
-                    if mi then
-                        lines[#lines+1] = '<font color="'..mi.color..'">'..mi.full..'</font>'
-                        plain[#plain+1] = mi.full
-                    elseif S.in_arena_building then
-                        lines[#lines+1] = '<font color="#e5484d">Pit</font>'
-                        plain[#plain+1] = "Pit"
-                    end
-                    if phase ~= "" then
-                        lines[#lines+1] = '<font color="#d0d0d0">'..phase..'</font>'
-                        plain[#plain+1] = phase
-                    end
-                    if S.in_arena then
-                        if S.arena_opp then
-                            local opp_name = S.arena_opp.Name or "?"
-                            local n_fighters = 0
-                            for _ in pairs(S.arena_fighters) do n_fighters = n_fighters + 1 end
-                            local extra = n_fighters > 1 and (" +"..(n_fighters-1)) or ""
-                            lines[#lines+1] = '<font color="#e5484d">vs '..opp_name..extra..'</font>'
-                            plain[#plain+1] = "vs " .. opp_name .. extra
-                        end
-                    elseif next(S.arena_fighters) then
-                        local names = {}
-                        for char in pairs(S.arena_fighters) do
-                            if char and char.Parent then names[#names+1] = char.Name end
-                        end
-                        if #names >= 2 then
-                            local extra = #names > 2 and (" +"..(#names-2)) or ""
-                            lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' vs '..names[2]..extra..'</font>'
-                            plain[#plain+1] = names[1] .. " vs " .. names[2] .. extra
-                        elseif #names == 1 then
-                            lines[#lines+1] = '<font color="#b5b5b5">'..names[1]..' fighting</font>'
-                            plain[#plain+1] = names[1] .. " fighting"
-                        end
-                        lines[#lines+1] = '<font color="#666666">spectating</font>'
-                        plain[#plain+1] = "spectating"
-                    elseif S.in_arena_building then
-                        lines[#lines+1] = '<font color="#666666">in pit</font>'
-                        plain[#plain+1] = "in pit"
-                    end
-                end
+                local lines, plain, in_pit = pit_lines()
                 local rich = table.concat(lines, "\n")
                 local vis = C.arena_hud_visible and in_pit
-                if rich ~= last_arena_rich then
+                if rich ~= last_pit_rich then
                     arena_lbl.Text = rich
                     arena_shadow.Text = table.concat(plain, "\n")
-                    last_arena_rich = rich
+                    last_pit_rich = rich
                 end
                 arena_lbl.Visible = vis; arena_shadow.Visible = vis
             end)
@@ -9258,13 +8516,6 @@ build_hud = function()
 end
 
 build_hud()
-
-task.spawn(function()
-    while S.running do
-        task.wait(1.0)
-        autosave_config_tick()
-    end
-end)
 
 -- expose our unhook so the next execution can cleanly replace this instance
 do
@@ -9280,4 +8531,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.73 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.74 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
