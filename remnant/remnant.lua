@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.66
-    v5.66: parry defends against party/clan/whitelisted attackers too (counter still skips them), weapon-drawn attribute fallback, HUD version + persistent input/sheath state
+    VNY // REMNANT v5.67
+    v5.67: remove pre-emptive near-enemy unsheathe (auto unsheathe only draws reactively on a real incoming attack), HUD child features respect parent toggles (Guard-Dodge needs Dodge, Weapon matchup needs ESP)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -4873,23 +4873,8 @@ local function combat_tick()
     -- forced even when auto_unsheathe is off (block is impossible while sheathed)
     local sheathed_this_frame = is_weapon_sheathed() or false
 
-    -- pre-emptive unsheathe: draw weapon when ANY enemy is within range
-    -- this ensures weapon is ready BEFORE attack detection (no timing penalty)
-    if sheathed_this_frame and #S.combat_ents > 0 then
-        local any_close = false
-        for _, ent in ipairs(S.combat_ents) do
-            local er = hrp(ent.char)
-            if er and mag(mp, er.Position) <= C.scan_range and should_react(ent.char) then
-                any_close = true
-                break
-            end
-        end
-        if any_close then
-            press_unsheathe(true)
-            sheathed_this_frame = false  -- assume draw will register by next frame
-            dbg("PRE-EMPTIVE UNSHEATHE: enemy in range")
-        end
-    end
+    -- auto unsheathe is reactive only: drawn on an actual incoming reachable attack
+    -- (combat_parry_block.lua / guard_tick), never just because someone is nearby.
 
     -- detect our own weapon + draw state (for matchup overlay and combo order reset)
     if S.fn % 6 == 0 then
@@ -7481,7 +7466,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.66 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.67 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8869,7 +8854,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.66 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.67 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9214,12 +9199,12 @@ build_hud = function()
                 add("Instant", C.instant_face)
                 add("ESP", C.esp_on)
                 add("Anti-Feint", C.anti_feint)
-                if C.guard_dodge then
+                if C.dodge_on and C.guard_dodge then
                     local ex_txt = fmt("Guard-Dodge (%d%%/%d%%)", S.my_exhaustion, C.guard_dodge_pct)
                     lines[#lines + 1] = '<font color="' .. g .. '">' .. ex_txt .. '</font>'; plain[#plain + 1] = ex_txt
                 end
                 add("Combo Predict", C.combo_predict)
-                if C.matchup_overlay then
+                if C.esp_on and C.matchup_overlay then
                     local wep = S.my_weapon ~= "?" and S.my_weapon or "detecting..."
                     local wep_txt = fmt("Weapon: %s", wep)
                     lines[#lines + 1] = '<font color="' .. g .. '">' .. wep_txt .. '</font>'; plain[#plain + 1] = wep_txt
@@ -9227,8 +9212,8 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.66</font>'
-                plain[#plain + 1] = "VNY v5.66"
+                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.67</font>'
+                plain[#plain + 1] = "VNY v5.67"
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9333,4 +9318,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.66 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.67 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
