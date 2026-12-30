@@ -4685,7 +4685,9 @@ do
     function PGEO.live_calib(char, part_name, rows, tp, root_cf, ckey, now)
         if not char or not rows or #rows == 0 then return nil end
         local e = PGEO.parts(char, now)
-        local part = e and ((part_name == "Secbox" and e.secbox) or e.hitbox) or nil
+        if not e then return nil end
+        local part = e.hitbox
+        if part_name == "Secbox" then part = e.secbox end
         if not part or not part.Parent then return nil end
         local ok, cf, sz = pcall(function() return part.CFrame, part.Size end)
         if not ok or not cf or not sz then return nil end
