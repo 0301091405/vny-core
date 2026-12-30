@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.67
-    v5.67: remove pre-emptive near-enemy unsheathe (auto unsheathe only draws reactively on a real incoming attack), HUD child features respect parent toggles (Guard-Dodge needs Dodge, Weapon matchup needs ESP)
+    VNY // REMNANT v5.68
+    v5.68: robust input path self-healing - block-animation proof independent of WeaponController module, automatic input path cycling on failed presses (ic -> disp -> mob -> vim), weapon drawn from @WeaponDrawn attribute
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1698,6 +1698,28 @@ G = {
     ic = nil,                     -- cached InputController module (native SetBlockHeld path)
 }
 
+-- guard proof independent of WeaponController module: block animation tracks
+-- (Katana / Naginata / Pistol Block) play whenever the game actually guards
+G.block_anim_playing = function()
+    local ch = LP.Character
+    if not ch then return false end
+    local h = ch:FindFirstChildOfClass("Humanoid")
+    local a = h and h:FindFirstChildOfClass("Animator")
+    if not a then return false end
+    local ok, trs = pcall(a.GetPlayingAnimationTracks, a)
+    if not ok or type(trs) ~= "table" then return false end
+    for _, tr in ipairs(trs) do
+        local id = tr.Animation and tr.Animation.AnimationId
+        if id == "rbxassetid://87085232234816" or id == "rbxassetid://78914373953800" or id == "rbxassetid://88853390774918" then
+            if tr.IsPlaying ~= false and (tr.Speed or 1) > 0.01 then return true end
+        end
+    end
+    return false
+end
+-- input paths cycle on repeated press failures (isolated module cache / blocked VIM etc.)
+G.path_order = { "ic", "disp", "mob", "vim", "evt" }
+G.path_start = 1
+
 local function gtrace(_msg) end
 local function _gdbg(msg)
     if C.debug then dbg("[guard] " .. tostring(msg)) end
@@ -1753,7 +1775,13 @@ end
 
 local function guard_poll()
     local blocking = false
-    if WC then pcall(function() blocking = WC.IsBlocking() == true end) end
+    if WC then
+        local ok, v = pcall(function() return WC.IsBlocking() end)
+        if ok and v == true then blocking = true end
+    end
+    -- cross-check with the block animation: if the module copy is stale/isolated and
+    -- reports false while the game is visibly guarding, trust the animation
+    if not blocking and G.block_anim_playing() then blocking = true end
     G.blocking = blocking
     return blocking
 end
@@ -1761,20 +1789,48 @@ end
 local function guard_can_block()
     if not S.is_active() then return false end
     if not WC then return true end
+    -- detect a stale / isolated WeaponController module: its IsWeaponDrawn disagrees with
+    -- the server-replicated @WeaponDrawn attribute -> do not let its CanBlock gate presses
+    local ch = LP.Character
+    if ch then
+        local oka, av = pcall(function() return ch:GetAttribute("WeaponDrawn") end)
+        if oka and av ~= nil then
+            local okw, wv = pcall(function() return WC.IsWeaponDrawn() end)
+            if okw and wv == false and av == true then
+                G.wc_bad_until = tick() + 6
+            end
+        end
+    end
+    if (G.wc_bad_until or 0) > tick() then return true end
     local ok, v = pcall(function() return WC.CanBlock() end)
     return (not ok) or v == true
 end
 
 local function guard_drawn()
-    if WC then
-        local ok, v = pcall(function() return WC.IsWeaponDrawn() end)
-        if ok and (v == true or v == false) then return v end
-    end
-    -- fallback: character attribute set by the game (works when require/module is blocked)
+    -- server-replicated @WeaponDrawn attribute is authoritative once true (drawn).
+    -- While false, allow client-predicted WC.IsWeaponDrawn()==true during the draw animation.
     local ch = LP.Character
     if ch then
         local ok, v = pcall(function() return ch:GetAttribute("WeaponDrawn") end)
-        if ok and v ~= nil then return v == true end
+        if ok and v ~= nil then
+            local attr = (v == true)
+            if attr then
+                if WC then
+                    local okw, wv = pcall(function() return WC.IsWeaponDrawn() end)
+                    if okw and wv == false then G.wc_bad_until = tick() + 6 end
+                end
+                return true
+            end
+            if WC then
+                local okw, wv = pcall(function() return WC.IsWeaponDrawn() end)
+                if okw and wv == true then return true end
+            end
+            return false
+        end
+    end
+    if WC then
+        local ok, v = pcall(function() return WC.IsWeaponDrawn() end)
+        if ok and (v == true or v == false) then return v end
     end
     return true
 end
@@ -1837,9 +1893,6 @@ local function press_block(reason)
     guard_unblock_native()
     G.path = nil
     G.ic_owned = false
-    -- native InputController path first: SetBlockHeld(true, "Shared") calls the game's own
-    -- HandleDefensePress (RetainGuard / StartBlocking) without VIM or touch simulation,
-    -- so it works on PC, mobile and executors where VirtualInputManager is restricted
     if G.ic == nil then
         pcall(function()
             local ps = LP:FindFirstChild("PlayerScripts")
@@ -1853,64 +1906,75 @@ local function press_block(reason)
             end
         end)
     end
-    if G.ic then
-        local ok = pcall(function() G.ic.SetBlockHeld(true, "Shared") end)
-        if ok then
-            -- only an explicit false from IsBlockHeld means the native press did not register;
-            -- errors/nil on quirky executors trust the native call instead of dropping to VIM
-            local held = true
-            local hok, hv = pcall(function()
-                if type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
-                return nil
-            end)
-            if hok and hv == false then held = false end
-            if held then G.path = "ic"; G.ic_owned = true end
-        end
-    end
-    if G.path == nil and _inputDispatcher then
-        -- game InputDispatcher synthetic Touch route (Touch.shared=true): invokes the same
-        -- Block action -> InputController.SetBlockHeld(true, "Shared") without VIM; works on PC too
-        local tok, tres = pcall(function() return _inputDispatcher.Touch("Block", true) end)
-        if tok and tres == true then
-            local held, known = false, false
-            local hok, hv = pcall(function()
-                if G.ic and type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
-                return nil
-            end)
-            if hok and hv ~= nil then known = true; held = hv == true end
-            if not known and WC then
-                local bok, bv = pcall(function() return WC.IsBlocking() end)
-                if bok and bv ~= nil then known = true; held = bv == true end
+    -- cycle through input paths starting from the last working path (or the next path
+    -- after a failure): ic -> disp -> mob -> vim -> evt
+    local order = G.path_order
+    local start = G.path_start or 1
+    local n = #order
+    for off = 0, n - 1 do
+        local p = order[((start - 1 + off) % n) + 1]
+        if p == "ic" then
+            if G.ic then
+                local ok = pcall(function() G.ic.SetBlockHeld(true, "Shared") end)
+                if ok then
+                    local held = true
+                    local hok, hv = pcall(function()
+                        if type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
+                        return nil
+                    end)
+                    if hok and hv == false then held = false end
+                    if held then G.path = "ic"; G.ic_owned = true end
+                end
             end
-            if held or not known then
-                G.path = "disp"; G.ic_owned = true
-            else
-                pcall(function() _inputDispatcher.Touch("Block", false) end)
+        elseif p == "disp" then
+            if _inputDispatcher then
+                local tok, tres = pcall(function() return _inputDispatcher.Touch("Block", true) end)
+                if tok and tres == true then
+                    local held, known = false, false
+                    local hok, hv = pcall(function()
+                        if G.ic and type(G.ic.IsBlockHeld) == "function" then return G.ic.IsBlockHeld() end
+                        return nil
+                    end)
+                    if hok and hv ~= nil then known = true; held = hv == true end
+                    if not known and WC then
+                        local bok, bv = pcall(function() return WC.IsBlocking() end)
+                        if bok and bv ~= nil then known = true; held = bv == true end
+                    end
+                    if held or not known then
+                        G.path = "disp"; G.ic_owned = true
+                    else
+                        pcall(function() _inputDispatcher.Touch("Block", false) end)
+                    end
+                elseif tok then
+                    pcall(function() _inputDispatcher.Touch("Block", false) end)
+                end
             end
-        elseif tok then
-            pcall(function() _inputDispatcher.Touch("Block", false) end)
+        elseif p == "mob" then
+            if _isMobile and _mob and _mob.block and mob_touch_down then
+                G.path = "mob"
+                G.touch_btn = _mob.block
+                pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
+            end
+        elseif p == "vim" then
+            if VIM then
+                G.path = "vim"
+                pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
+                pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
+            end
+        elseif p == "evt" then
+            if mouse2press then
+                G.path = "evt"
+                pcall(mouse2press)
+            end
         end
-    end
-    if G.path == nil then
-        if _isMobile and _mob and _mob.block and mob_touch_down then
-            G.path = "mob"
-            G.touch_btn = _mob.block
-            pcall(function() mob_touch_down(_mob.block, T_BLOCK) end)
-        elseif VIM then
-            -- clear a stale right button state, then press
-            G.path = "vim"
-            pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
-            pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, true, game, 0) end)
-        elseif mouse2press then
-            G.path = "evt"
-            pcall(mouse2press)
-        end
+        if G.path ~= nil then break end
     end
     if G.path == nil then
         G.input_fail_at = tick()
+        G.press_fail_streak = (G.press_fail_streak or 0) + 1
         return false
     end
-    G.input_ok_at = tick()
+    G.path_used = G.path
     G.down = true
     G.down_at = tick()
     -- TAP-ONLY (pistol-style): key is released after a short 60ms pulse; the game's
@@ -1927,19 +1991,6 @@ local function press_block(reason)
     G.press_count = G.press_count + 1
     block_release_at = 0
     gtrace(("PRESS #%d %s"):format(G.press_count, G.last_press_reason))
-    -- native + InputDispatcher paths start the guard synchronously: if the game refused
-    -- (sheathed / recovery / stun / action lock), undo the key at once instead of leaving
-    -- it held until the unconfirmed-press retry (source of held=true block=false pulses)
-    if (G.path == "ic" or G.path == "disp") and WC then
-        -- only an EXPLICIT false from IsBlocking means the game refused the guard;
-        -- if the executor errors/nils the call, trust the successful native press
-        local vok, vblk = pcall(function() return WC.IsBlocking() end)
-        if vok and vblk == false then
-            G.tap_release_at = 0
-            _raw_release("press_refused")
-            return false
-        end
-    end
     return true
 end
 
@@ -2379,7 +2430,17 @@ function guard_tick(now)
     if blocking and not G.was_blocking then
         G.raised_at = now
         G.refresh_done_for = nil
-        gtrace("RAISED")
+        -- remember which input path actually raised the guard; clear failure warning
+        if G.path_used then
+            for idx, p in ipairs(G.path_order) do
+                if p == G.path_used then G.path_start = idx; break end
+            end
+        end
+        G.input_ok_at = now
+        G.input_fail_at = 0
+        G.press_fail_streak = 0
+        G.wc_bad_until = 0
+        gtrace("RAISED " .. tostring(G.path_used or ""))
     elseif not blocking and G.was_blocking then
         gtrace(fmt("DROPPED after %.0fms", G.raised_at > 0 and (now - G.raised_at) * 1000 or 0))
         G.raised_at = 0
@@ -2396,8 +2457,8 @@ function guard_tick(now)
     -- when WeaponController.CanBlock() is true; otherwise it silently ignores the press with
     -- no DefenseRejected remote). Detect it, retract optimistic coverage, release the key
     -- and let the demand retry once the game allows blocking again.
-    if WC and G.down and not blocking and G.press_unconfirmed_since > 0
-        and (now - G.press_unconfirmed_since) >= 0.055 then
+    if G.down and not blocking and G.press_unconfirmed_since > 0
+        and (now - G.press_unconfirmed_since) >= 0.045 then
         local since = G.press_unconfirmed_since
         for _, d in pairs(G.demands) do
             if d.covered and not d.contact and d.pressed_at and d.pressed_at >= since - 0.03 then
@@ -2406,6 +2467,15 @@ function guard_tick(now)
                 if d.press_at < now + 0.025 then d.press_at = now + 0.025 end
             end
         end
+        -- this input path did not raise the guard: rotate to the next path next press
+        local failed = G.path_used or G.path
+        if failed then
+            for idx, p in ipairs(G.path_order) do
+                if p == failed then G.path_start = (idx % #G.path_order) + 1; break end
+            end
+        end
+        G.press_fail_streak = (G.press_fail_streak or 0) + 1
+        if G.press_fail_streak >= 4 then G.input_fail_at = now end
         G.reblock_release_at = 0
         G.reblock_press_at = 0
         G.tap_key = nil
@@ -2413,7 +2483,7 @@ function guard_tick(now)
         G.refresh_at = 0
         G.refresh_used = false
         _raw_release("press_unconfirmed")
-        gtrace("PRESS_UNCONFIRMED retry")
+        gtrace("PRESS_UNCONFIRMED retry next=" .. tostring(G.path_start))
     end
 
     -- keep attacker look/spin tracking warm for every live demand
@@ -7466,7 +7536,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.67 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.68 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8854,7 +8924,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.67 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.68 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9212,8 +9282,8 @@ build_hud = function()
                 add("Skin Changer", C.skin_changer)
                 add("No Fall Stun", C.no_fall_stun)
                 add("Faster Draw", C.fast_draw)
-                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.67</font>'
-                plain[#plain + 1] = "VNY v5.67"
+                lines[#lines + 1] = '<font color="#8a8f98">VNY v5.68</font>'
+                plain[#plain + 1] = "VNY v5.68"
                 local rich = table.concat(lines, "\n")
                 local vis = C.hud_visible and #lines > 0
                 -- only update GUI text when content changed
@@ -9318,4 +9388,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.67 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.68 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
