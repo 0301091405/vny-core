@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.52
-    v5.52: directional blade sweep check (real Reach segments vs our root, spin fallback) removes wasted far/side parries; stale holds no longer bridge across attacks except recent feints
+    VNY // REMNANT v5.53
+    v5.53: tighter timing (PARRY_LEAD 0.045, smaller ping buffer), real R6 body AABB sweep test, early release when sweep no longer reaches; fragment weight fix uses CarriedCrates attribute
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -146,7 +146,7 @@ local DETECT_FRESH   = 0.18  -- wider window to catch animation starts reliably
 -- parry lead: block pressed this many seconds BEFORE hit arrives
 -- lower = block closer to hit = MORE post-hit deflect margin
 -- plead 0.09 → block 90ms early → 90ms of deflect AFTER hit (centered in window)
-local PARRY_LEAD     = 0.07  -- 70ms pre-hit, 110ms deflect window left after hitStart
+local PARRY_LEAD     = 0.045 -- 45ms pre-hit, 135ms deflect window left after hitStart
 local PARRY_LEAD_MAX = 0.60  -- hard cap (RTT-adaptive lead: arrival ~PARRY_LEAD before predicted contact)
 
 -- v6 guard engine (PlaceVersion 7301 block mechanics)
@@ -1196,6 +1196,107 @@ local function contact_from_sweep(lx, ly, lz, curve, h, tp, spd, approach, lunge
     return nil
 end
 
+local function contact_from_sweep_box(ctx, curve, tp, spd, approach, lunge_d)
+    -- Exact segment vs body AABB test: blade/shaft centerline endpoints from Reach
+    -- samples are moved to world space (attacker root + lunge forward shift), then into
+    -- our root local space; ctx box already includes the blade cross-section padding.
+    if not curve or #curve == 0 or not ctx then return nil end
+    if not spd or spd <= 0.05 then spd = 1 end
+    local close = approach or 0
+    if close < 0 then close = 0 elseif close > 24 then close = 24 end
+    local d0 = 0
+    local tpc = tp
+    if lunge_d and lunge_d > 0 then
+        if tpc > lunge_d then tpc = lunge_d end
+        if tpc < 0 then tpc = 0 end
+        d0 = lunge_travel(tpc, lunge_d)
+    end
+    local ax, ay, az = ctx.ax, ctx.ay, ctx.az
+    local arx, ary, arz = ctx.arx, ctx.ary, ctx.arz
+    local aux, auy, auz = ctx.aux, ctx.auy, ctx.auz
+    local alx, aly, alz = ctx.alx, ctx.aly, ctx.alz
+    local qx, qy, qz = ctx.qx, ctx.qy, ctx.qz
+    local qrx, qry, qrz = ctx.qrx, ctx.qry, ctx.qrz
+    local qux, quy, quz = ctx.qux, ctx.quy, ctx.quz
+    local qlx, qly, qlz = ctx.qlx, ctx.qly, ctx.qlz
+    local minx, maxx, miny, maxy, minz, maxz = ctx.minx, ctx.maxx, ctx.miny, ctx.maxy, ctx.minz, ctx.maxz
+    for i = 1, #curve do
+        local sm = curve[i]
+        local s = sm[1]
+        if s >= tp - 0.02 then
+            local dt = (s - tp) / spd
+            if dt < 0 then dt = 0 end
+            local closing = 0
+            if close > 0 then
+                closing = close * dt
+                if lunge_d and lunge_d > 0 then
+                    local s2 = s
+                    if s2 > lunge_d then s2 = lunge_d end
+                    local lr = lunge_travel(s2, lunge_d) - d0
+                    if lr < 0 then lr = 0 end
+                    if closing > lr then closing = lr end
+                end
+            end
+            local x1, y1, z1 = sm[2], sm[3], sm[4]
+            local x2, y2, z2 = sm[5], sm[6], sm[7]
+            local fld = closing
+            -- world endpoints: root + R*x + U*y + L*(closing - z)
+            local w1x = ax + arx * x1 + aux * y1 + alx * (fld - z1)
+            local w1y = ay + ary * x1 + auy * y1 + aly * (fld - z1)
+            local w1z = az + arz * x1 + auz * y1 + alz * (fld - z1)
+            local w2x = ax + arx * x2 + aux * y2 + alx * (fld - z2)
+            local w2y = ay + ary * x2 + auy * y2 + aly * (fld - z2)
+            local w2z = az + arz * x2 + auz * y2 + alz * (fld - z2)
+            -- into our root local space (x=R, y=U, z=-L)
+            local dx1, dy1, dz1 = w1x - qx, w1y - qy, w1z - qz
+            local ax1 = dx1 * qrx + dy1 * qry + dz1 * qrz
+            local ay1 = dx1 * qux + dy1 * quy + dz1 * quz
+            local az1 = -(dx1 * qlx + dy1 * qly + dz1 * qlz)
+            local dx2, dy2, dz2 = w2x - qx, w2y - qy, w2z - qz
+            local bx1 = dx2 * qrx + dy2 * qry + dz2 * qrz
+            local by1 = dx2 * qux + dy2 * quy + dz2 * quz
+            local bz1 = -(dx2 * qlx + dy2 * qly + dz2 * qlz)
+            -- slab test segment A->B against root-local body box
+            local tmin, tmax = 0, 1
+            local sdx, sdy, sdz = bx1 - ax1, by1 - ay1, bz1 - az1
+            local hit = true
+            if math.abs(sdx) < 1e-9 then
+                if ax1 < minx or ax1 > maxx then hit = false end
+            else
+                local ta, tb = (minx - ax1) / sdx, (maxx - ax1) / sdx
+                if ta > tb then ta, tb = tb, ta end
+                if ta > tmin then tmin = ta end
+                if tb < tmax then tmax = tb end
+                if tmin > tmax then hit = false end
+            end
+            if hit then
+                if math.abs(sdy) < 1e-9 then
+                    if ay1 < miny or ay1 > maxy then hit = false end
+                else
+                    local ta, tb = (miny - ay1) / sdy, (maxy - ay1) / sdy
+                    if ta > tb then ta, tb = tb, ta end
+                    if ta > tmin then tmin = ta end
+                    if tb < tmax then tmax = tb end
+                    if tmin > tmax then hit = false end
+                end
+            end
+            if hit then
+                if math.abs(sdz) < 1e-9 then
+                    if az1 < minz or az1 > maxz then hit = false end
+                else
+                    local ta, tb = (minz - az1) / sdz, (maxz - az1) / sdz
+                    if ta > tb then ta, tb = tb, ta end
+                    if ta > tmin then tmin = ta end
+                    if tb < tmax then tmax = tb end
+                    if tmin > tmax then hit = false end
+                end
+            end
+            if hit then return dt end
+        end
+    end
+    return nil
+end
+
 local function should_parry_attack(dist, reach, t_start, t_end, approach, close_cap)
     -- reach = dump-derived static contact reach (blade/shaft endpoint norm + body margin)
     -- close_cap = remaining lunge travel from the current clip time to hitEnd (lunge_travel)
@@ -1210,8 +1311,8 @@ local function should_parry_attack(dist, reach, t_start, t_end, approach, close_
         -- prediction later (max 0.04s keeps a >=30ms early margin).
         local wlen = (t_end or t_start) - t_start
         local shift = 0
-        if wlen > 0.176 then
-            shift = math.min(0.04, 0.5 * wlen - 0.088)
+        if wlen > 0.228 then
+            shift = math.min(0.025, 0.5 * wlen - 0.114)
         end
         return true, t_start + shift
     end
@@ -2921,8 +3022,14 @@ end
 -- into the controller; the toggle-off restores the real count.
 local apply_ignore_fragment_weight
 do
+    -- v7322 MovementController: UpdateFragmentCount() takes NO argument and simply
+    -- recalculates speed; SetSpeed reads fragmentCount from
+    -- LocalPlayer:GetAttribute("CarriedCrates"). To ignore the weight we mirror the
+    -- real count and temporarily force the LOCAL attribute to 0 while the toggle is on,
+    -- restoring the real count when the toggle is turned off.
     local wf_mc = nil
     local wf_real_count = 0
+    local wf_applying = false
 
     local function wf_try_require()
         if wf_mc then return wf_mc end
@@ -2939,12 +3046,27 @@ do
         return wf_mc
     end
 
+    local function wf_get_attr()
+        local v = 0
+        pcall(function() v = tonumber(LP:GetAttribute("CarriedCrates")) or 0 end)
+        if v < 0 then v = 0 end
+        return v
+    end
+
     local function wf_push()
         local mc = wf_try_require()
-        if not mc then return end
+        local target = 0
+        if not C.ignore_fragment_weight then target = wf_real_count end
+        wf_applying = true
         pcall(function()
-            mc.UpdateFragmentCount(C.ignore_fragment_weight and 0 or wf_real_count)
+            if wf_get_attr() ~= target then
+                LP:SetAttribute("CarriedCrates", target)
+            end
         end)
+        if mc then
+            pcall(function() mc.UpdateFragmentCount() end)
+        end
+        wf_applying = false
     end
     apply_ignore_fragment_weight = wf_push
 
@@ -2956,7 +3078,25 @@ do
         wf_push()
     end
 
+    local function wf_on_attr()
+        if wf_applying then return end
+        local v = wf_get_attr()
+        if C.ignore_fragment_weight then
+            if v ~= 0 then
+                wf_real_count = v
+                S.frag_count = v
+                wf_push()
+            end
+        else
+            wf_real_count = v
+            S.frag_count = v
+        end
+    end
+
     local function wf_bind_remotes()
+        pcall(function()
+            S.conns.wf_attr = LP:GetAttributeChangedSignal("CarriedCrates"):Connect(wf_on_attr)
+        end)
         local rs = game:GetService("ReplicatedStorage")
         local cr = rs:FindFirstChild("CombatRemotes")
         local ev = cr and cr:FindFirstChild("UpdateFragmentCount")
@@ -2988,13 +3128,17 @@ do
     end
 
     task.spawn(function()
+        wf_real_count = wf_get_attr()
+        S.frag_count = wf_real_count
         wf_try_require()
         wf_bind_remotes()
         wf_push()
         while S.running do
             if C.ignore_fragment_weight then
-                local mc = wf_try_require()
-                if mc then pcall(function() mc.UpdateFragmentCount(0) end) end
+                if wf_get_attr() ~= 0 then wf_push() end
+            else
+                local cur = wf_get_attr()
+                if cur ~= wf_real_count then wf_real_count = cur; S.frag_count = cur end
             end
             task.wait(0.15)
         end
@@ -4413,11 +4557,11 @@ local function combat_tick()
                 if ps >= pk then
                     pk = ps
                 elseif ps < prev - 0.004 then
-                    -- ping fell: the spike is over; collapse the buffer to at most 35ms
-                    pk = math.min(pk, ps + 0.035)
+                    -- ping fell: the spike is over; collapse the buffer to at most 20ms
+                    pk = math.min(pk, ps + 0.020)
                     if pk < ps then pk = ps end
                 else
-                    pk = math.max(ps, pk - 0.030)
+                    pk = math.max(ps, pk - 0.020)
                 end
                 S._ping_prev_s = ps
                 S._ping_s = ps          -- current RTT sample (deflect window model)
@@ -4865,8 +5009,57 @@ local function combat_tick()
                     lunge_cap = lunge_travel(lunge_d, lunge_d) - lunge_travel(tp_l, lunge_d)
                     if lunge_cap < 0 then lunge_cap = 0 end
                 end
+                -- dynamic body AABB in our root local space (R6 parts, current pose; cached per frame)
+                if S._body_frame ~= S.fn then
+                    S._body_frame = S.fn
+                    S._body_bb = nil
+                    S._body_root = nil
+                    pcall(function()
+                        local mych = LP.Character
+                        local myr = mych and mych:FindFirstChild("HumanoidRootPart")
+                        if not myr then return end
+                        local qcf = myr.CFrame
+                        local qR, qU, qL = qcf.RightVector, qcf.UpVector, qcf.LookVector
+                        local qp = qcf.Position
+                        local minx, miny, minz = 1e9, 1e9, 1e9
+                        local maxx, maxy, maxz = -1e9, -1e9, -1e9
+                        local any = false
+                        for _, part in ipairs(mych:GetChildren()) do
+                            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                                local pp = part.Position
+                                local dx, dy, dz = pp.X - qp.X, pp.Y - qp.Y, pp.Z - qp.Z
+                                local cx = dx * qR.X + dy * qR.Y + dz * qR.Z
+                                local cy = dx * qU.X + dy * qU.Y + dz * qU.Z
+                                local cz = -(dx * qL.X + dy * qL.Y + dz * qL.Z)
+                                local pcf = part.CFrame
+                                local pR, pU, pL = pcf.RightVector, pcf.UpVector, pcf.LookVector
+                                local hs = part.Size * 0.5
+                                local ex = math.abs(pR:Dot(qR)) * hs.X + math.abs(pU:Dot(qR)) * hs.Y + math.abs(pL:Dot(qR)) * hs.Z
+                                local ey = math.abs(pR:Dot(qU)) * hs.X + math.abs(pU:Dot(qU)) * hs.Y + math.abs(pL:Dot(qU)) * hs.Z
+                                local ez = math.abs(pR:Dot(qL)) * hs.X + math.abs(pU:Dot(qL)) * hs.Y + math.abs(pL:Dot(qL)) * hs.Z
+                                if cx - ex < minx then minx = cx - ex end
+                                if cx + ex > maxx then maxx = cx + ex end
+                                if cy - ey < miny then miny = cy - ey end
+                                if cy + ey > maxy then maxy = cy + ey end
+                                if cz - ez < minz then minz = cz - ez end
+                                if cz + ez > maxz then maxz = cz + ez end
+                                any = true
+                            end
+                        end
+                        if any then
+                            local pad = 0.36
+                            S._body_bb = { minx = minx - pad, maxx = maxx + pad, miny = miny - pad, maxy = maxy + pad, minz = minz - pad, maxz = maxz + pad }
+                            S._body_root = {
+                                qx = qp.X, qy = qp.Y, qz = qp.Z,
+                                qrx = qR.X, qry = qR.Y, qrz = qR.Z,
+                                qux = qU.X, quy = qU.Y, quz = qU.Z,
+                                qlx = qL.X, qly = qL.Y, qlz = qL.Z,
+                            }
+                        end
+                    end)
+                end
                 local use_seg = false
-                local lx, ly, lz = 0, 0, 0
+                local actx = nil
                 if atk.seg and er and er.CFrame then
                     local spin = false
                     pcall(function()
@@ -4883,10 +5076,26 @@ local function combat_tick()
                         end
                         S._look_prev[ent.char] = { x = lv.X, y = lv.Y, z = lv.Z, t = now }
                     end)
-                    if not spin then
+                    if not spin and S._body_bb and S._body_root then
                         pcall(function()
-                            local lu = er.CFrame:PointToObjectSpace(mp)
-                            lx, ly, lz = lu.X, lu.Y, lu.Z
+                            local acf = er.CFrame
+                            local aR, aU, aL = acf.RightVector, acf.UpVector, acf.LookVector
+                            local ap = acf.Position
+                            local br = S._body_root
+                            local bb = S._body_bb
+                            actx = {
+                                ax = ap.X, ay = ap.Y, az = ap.Z,
+                                arx = aR.X, ary = aR.Y, arz = aR.Z,
+                                aux = aU.X, auy = aU.Y, auz = aU.Z,
+                                alx = aL.X, aly = aL.Y, alz = aL.Z,
+                                qx = br.qx, qy = br.qy, qz = br.qz,
+                                qrx = br.qrx, qry = br.qry, qrz = br.qrz,
+                                qux = br.qux, quy = br.quy, quz = br.quz,
+                                qlx = br.qlx, qly = br.qly, qlz = br.qlz,
+                                minx = bb.minx, maxx = bb.maxx,
+                                miny = bb.miny, maxy = bb.maxy,
+                                minz = bb.minz, maxz = bb.maxz,
+                            }
                             use_seg = true
                         end)
                     end
@@ -4894,7 +5103,7 @@ local function combat_tick()
                 local curve_used = false
                 if use_seg then
                     local sg = (phase == 2 and atk.seg2) or atk.seg
-                    t_contact = contact_from_sweep(lx, ly, lz, sg, atk.h or 0, tp, spd, approach, lunge_d)
+                    t_contact = contact_from_sweep_box(actx, sg, tp, spd, approach, lunge_d)
                     curve_used = (t_contact ~= nil)
                     if t_contact then
                         gate_ok = true
@@ -4916,14 +5125,15 @@ local function combat_tick()
                 end
                 if gate_ok and curve_used and t_contact then
                     local span = t_win_end - t_contact
-                    if span > 0.176 then
-                        local sh = 0.5 * span - 0.088
-                        if sh > 0.04 then sh = 0.04 end
+                    if span > 0.228 then
+                        local sh = 0.5 * span - 0.114
+                        if sh > 0.025 then sh = 0.025 end
                         if sh > 0 then t_contact = t_contact + sh end
                     end
                 end
             end
             if not t_contact then t_contact = t_win_start end
+            if gate_ok then info.gate_false_at = nil end
 
             local parry_ok = C.parry_on and not S.pvp_safe and _entity_parry_ok
 
@@ -5007,6 +5217,25 @@ local function combat_tick()
             end
 
             if not gate_ok then
+                -- sweep no longer intersects us: after 60ms of persistent misses abort the
+                -- registered demand so the guard can release early instead of holding
+                if not info.gate_false_at or info.gate_false_s ~= info.start then
+                    info.gate_false_at = now
+                    info.gate_false_s = info.start
+                elseif now - info.gate_false_at >= 0.06 and not (phase == 1 and atk.hit2) then
+                    local akey2 = key .. "|" .. tostring(info.start)
+                    local dropped2 = false
+                    for fk, fd in pairs(G.demands) do
+                        if fd.attack_key == akey2 and not fd.contact then
+                            G.demands[fk] = nil
+                            dropped2 = true
+                        end
+                    end
+                    if dropped2 and (G.down or G.blocking) and next(G.demands) == nil then
+                        if G.hold_until > now + 0.02 then G.hold_until = now + 0.02 end
+                    end
+                    info.gate_false_at = now
+                end
                 -- out of reach: for a two-phase Naginata advance to the blade once the
                 -- shaft press opportunity is gone so phase 2 still registers in time
                 if phase == 1 and atk.hit2 then
@@ -6916,7 +7145,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.52 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.53 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8304,7 +8533,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.52 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.53 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8748,4 +8977,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.52 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.53 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
