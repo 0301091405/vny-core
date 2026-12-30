@@ -50,6 +50,8 @@ const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '';
 const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
 const DISCORD_ADMIN_IDS = (process.env.DISCORD_ADMIN_ID || '').split(',').map(s => s.trim()).filter(Boolean);
 const DISCORD_REDIRECT = `${SERVER_URL}/auth/discord/callback`;
+const OAUTH_RELAY_URL = (process.env.OAUTH_RELAY_URL || '').trim();
+const OAUTH_RELAY_SECRET = (process.env.OAUTH_RELAY_SECRET || '').trim();
 const adminSessions = new Map(); // token -> { discord_id, discord_name, avatar, created, ip, ua }
 const OAUTH_STATE_TTL = 10 * 60 * 1000; // 10 min — state is HMAC-signed, never kept in memory
 const ADMIN_SESSION_TTL = 8 * 3600 * 1000; // 8 hours (was 7 days)
@@ -153,15 +155,73 @@ function checkOAuthRate(req) {
     return entry.count <= 40;
 }
 
+// Cloudflare relay for the authorization-code exchange: Render's shared egress IPs are frequently
+// rate-limited by Discord's /oauth2/token (HTTP 429 with a ~20 min retry_after).
+async function relayTokenExchange(code) {
+    if (!OAUTH_RELAY_URL || !OAUTH_RELAY_SECRET) return null;
+    try {
+        const relayRes = await fetch(OAUTH_RELAY_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-relay-secret': OAUTH_RELAY_SECRET, 'User-Agent': 'vny-remnant-relay' },
+            body: JSON.stringify({ code, redirect_uri: DISCORD_REDIRECT }),
+        });
+        let relayJson = null;
+        try { relayJson = await relayRes.json(); } catch {}
+        return { httpStatus: relayRes.status, json: relayJson };
+    } catch (e) {
+        return { httpStatus: 0, json: null, error: String(e && e.message || e).slice(0, 100) };
+    }
+}
+
+async function exchangeDiscordCode(code) {
+    // try direct first (fast when Discord is not rate-limiting this IP); fall back to the relay on any failure
+    let directStatus = 'network';
+    let directData = null;
+    try {
+        const direct = await fetch('https://discord.com/api/oauth2/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                client_id: DISCORD_CLIENT_ID,
+                client_secret: DISCORD_CLIENT_SECRET,
+                grant_type: 'authorization_code',
+                code,
+                redirect_uri: DISCORD_REDIRECT,
+            }),
+        });
+        directStatus = direct.status;
+        try { directData = await direct.json(); } catch {}
+        if (direct.ok && directData && directData.access_token) {
+            return { ok: true, via: 'direct', status: direct.status, directStatus, data: directData };
+        }
+    } catch (e) {
+        directStatus = 'network';
+    }
+    const relay = await relayTokenExchange(code);
+    if (relay && relay.httpStatus === 200 && relay.json && relay.json.ok && relay.json.data && relay.json.data.access_token) {
+        return { ok: true, via: 'relay', status: relay.json.status, directStatus, data: relay.json.data };
+    }
+    const relayData = relay && relay.json ? relay.json.data : null;
+    const relayStatus = relay && relay.json ? relay.json.status : (relay ? relay.httpStatus : null);
+    const relayErr = relayData && relayData.error ? relayData.error : (relay && relay.json ? relay.json.error : null);
+    return {
+        ok: false,
+        via: relay ? 'relay' : 'direct',
+        status: relay ? (relayStatus || (relay.httpStatus || 'network')) : directStatus,
+        directStatus,
+        error: relayErr || (directData && directData.error) || 'unknown',
+        data: relayData || directData
+    };
+}
+
 // diagnostic: checks client_id/client_secret against Discord token endpoint without logging in.
-// valid credentials + bogus code => invalid_grant; wrong secret => invalid_client.
+// valid credentials + bogus code => invalid_grant; wrong secret => invalid_client; IP block => 429.
 let _oauthProbeCache = { at: 0, result: null };
 async function oauthCredentialProbe() {
     if (_oauthProbeCache.result && Date.now() - _oauthProbeCache.at < 60000) return _oauthProbeCache.result;
-    let result;
-    if (!DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET) {
-        result = { ok: false, error: 'oauth_env_missing' };
-    } else {
+    let direct = { ok: false, error: 'oauth_env_missing' };
+    let relay = null;
+    if (DISCORD_CLIENT_ID && DISCORD_CLIENT_SECRET) {
         try {
             const res = await fetch('https://discord.com/api/oauth2/token', {
                 method: 'POST',
@@ -177,18 +237,24 @@ async function oauthCredentialProbe() {
             let data = null;
             try { data = await res.json(); } catch {}
             const errCode = (data && data.error) || ('http_' + res.status);
-            const retryAfter = res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-after') || null;
-            result = {
+            direct = {
                 ok: errCode === 'invalid_grant',
                 error: errCode,
                 status: res.status,
                 desc: String((data && data.error_description) || '').slice(0, 120),
-                retry_after: retryAfter
+                retry_after: res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-after') || null
             };
         } catch (e) {
-            result = { ok: false, error: 'network_' + String(e && e.message || e).slice(0, 80) };
+            direct = { ok: false, error: 'network_' + String(e && e.message || e).slice(0, 80) };
+        }
+        const r = await relayTokenExchange('vny_credential_probe');
+        if (r) {
+            const d = r.json && r.json.data;
+            const errCode = (d && d.error) || (r.json && r.json.error) || ('relay_http_' + r.httpStatus);
+            relay = { ok: errCode === 'invalid_grant', error: errCode, status: (r.json && r.json.status) || r.httpStatus };
         }
     }
+    const result = { ok: direct.ok || Boolean(relay && relay.ok), direct, relay };
     _oauthProbeCache = { at: Date.now(), result };
     return result;
 }
@@ -668,26 +734,16 @@ app.get('/auth/discord/callback', async (req, res) => {
         return res.redirect('/auth/login?err=cfg');
     }
     try {
-        // exchange code for token
-        const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                client_id: DISCORD_CLIENT_ID,
-                client_secret: DISCORD_CLIENT_SECRET,
-                grant_type: 'authorization_code',
-                code,
-                redirect_uri: DISCORD_REDIRECT,
-            }),
-        });
-        let tokenData = null;
-        try { tokenData = await tokenRes.json(); } catch {}
-        if (!tokenRes.ok || !tokenData || !tokenData.access_token) {
-            const errCode = (tokenData && (tokenData.error || tokenData.message)) || ('http_' + tokenRes.status);
-            const retryAfter = tokenRes.headers.get('retry-after') || tokenRes.headers.get('x-ratelimit-reset-after') || '';
-            console.log(`[auth] token exchange failed: status=${tokenRes.status} error=${errCode} desc=${(tokenData && tokenData.error_description) || ''} retry_after=${retryAfter} redirect=${DISCORD_REDIRECT}`);
+        // exchange code for token (direct first, Cloudflare relay fallback when Render's IP is rate-limited)
+        const exchange = await exchangeDiscordCode(String(code));
+        if (!exchange.ok) {
+            const errCode = (exchange.data && (exchange.data.error || exchange.data.message)) || exchange.error || ('http_' + exchange.status);
+            const desc = (exchange.data && exchange.data.error_description) || '';
+            console.log(`[auth] token exchange failed: via=${exchange.via} status=${exchange.status} direct_status=${exchange.directStatus} error=${errCode} desc=${desc}`);
             return res.redirect('/auth/login?err=token&detail=' + encodeURIComponent(String(errCode).slice(0, 40)));
         }
+        const tokenData = exchange.data;
+        console.log(`[auth] token exchange ok: via=${exchange.via} direct_status=${exchange.directStatus}`);
 
         // get user info
         const userRes = await fetch('https://discord.com/api/users/@me', {
