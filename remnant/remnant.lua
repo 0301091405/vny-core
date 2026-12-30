@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.53
-    v5.53: tighter timing (PARRY_LEAD 0.045, smaller ping buffer), real R6 body AABB sweep test, early release when sweep no longer reaches; fragment weight fix uses CarriedCrates attribute
+    VNY // REMNANT v5.54
+    v5.54: pit safe zone is ONLY the 2nd floor gallery (other floors + stairs parry-open), Training Hall always parry-open against NPC dummies
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -1000,41 +1000,41 @@ local function detect_arena_gui_inner()
     end
 end
 
--- PvP-safe zones: Sewers / Tunnel / Sanctuary / Cave / Church + Pit building (non-fighting).
--- EXEMPT (parry stays enabled): Pit 2nd floor (gallery, DuellingPitSafeZoneBarrier boxes)
--- and the Training Hall (IsInTrainingZone / zone "Training").
--- Auto-parry is disabled automatically while S.pvp_safe is true (active Pit fight exempt).
+-- PvP-safe zones: Sewers / Tunnel / Sanctuary / Cave / Church + Pit 2ND FLOOR ONLY.
+-- Pit is a 3-storey carpark: only its 2nd floor (gallery, DuellingPitSafeZoneBarrier
+-- boxes) has no PvP -> parry disabled there. Other pit floors and the ramp/stairs
+-- keep PvP + parry enabled (S.in_arena_building alone is NOT a safe zone).
+-- Training Hall is ALWAYS parry-open (IsInTrainingZone / zone "Training"): the NPC
+-- dummies there must be parriable.
 -- Same client controller runs on PC and mobile, so zone detection is identical on both.
 local _tp_ctrl_ref = nil
 local _tp_ctrl_next_try = 0
 local function update_pvp_safe()
     local now = tick()
-    local safe = (S.in_arena_building == true and S.in_arena ~= true)
-    if safe then
-        -- Pit 2nd floor (gallery): DuellingPitGeometry.IsPointInBoxes over the 16
-        -- DuellingPitSafeZoneBarrier boxes under Map.Functionals["1v1Zone"]
-        pcall(function()
-            local map = workspace:FindFirstChild("Map")
-            local funcs = map and map:FindFirstChild("Functionals")
-            local zoneFolder = funcs and funcs:FindFirstChild("1v1Zone")
-            local barrier = zoneFolder and zoneFolder:FindFirstChild("DuellingPitSafeZoneBarrier")
-            local ch = LP.Character
-            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-            if barrier and hrp then
-                local p = hrp.Position
-                for _, part in ipairs(barrier:GetChildren()) do
-                    if part:IsA("BasePart") then
-                        local lp = part.CFrame:PointToObjectSpace(p)
-                        local hs = part.Size * 0.5
-                        if math.abs(lp.X) <= hs.X and math.abs(lp.Y) <= hs.Y and math.abs(lp.Z) <= hs.Z then
-                            safe = false
-                            break
-                        end
+    local safe = false
+    -- Pit 2nd floor (gallery): inside any of the 16 DuellingPitSafeZoneBarrier boxes
+    -- under Map.Functionals["1v1Zone"] (same IsPointInBoxes test the game uses).
+    pcall(function()
+        local map = workspace:FindFirstChild("Map")
+        local funcs = map and map:FindFirstChild("Functionals")
+        local zoneFolder = funcs and funcs:FindFirstChild("1v1Zone")
+        local barrier = zoneFolder and zoneFolder:FindFirstChild("DuellingPitSafeZoneBarrier")
+        local ch = LP.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if barrier and hrp then
+            local p = hrp.Position
+            for _, part in ipairs(barrier:GetChildren()) do
+                if part:IsA("BasePart") then
+                    local lp = part.CFrame:PointToObjectSpace(p)
+                    local hs = part.Size * 0.5
+                    if math.abs(lp.X) <= hs.X and math.abs(lp.Y) <= hs.Y and math.abs(lp.Z) <= hs.Z then
+                        safe = true
+                        break
                     end
                 end
             end
-        end)
-    end
+        end
+    end)
     if not _tp_ctrl_ref and now >= _tp_ctrl_next_try then
         _tp_ctrl_next_try = now + 1.0
         pcall(function()
@@ -1063,7 +1063,7 @@ local function update_pvp_safe()
         S.current_zone = zone
         if zone ~= "City" and zone ~= "Training" then safe = true end
     end
-    -- Training Hall is exempt: parry stays enabled there (attr or zone name)
+    -- Training Hall is always parry-open against the NPC dummies
     if in_training_attr or zone_training then safe = false end
     S.pvp_safe = safe
 end
@@ -7145,7 +7145,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.53 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.54 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8533,7 +8533,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.53 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.54 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8977,4 +8977,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.53 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.54 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
