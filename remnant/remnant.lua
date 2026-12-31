@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.77
-    v5.77: v5.76 hotfix - live hitbox pose lock orientation corrected (was 180deg flipped -> corrupted in-window prediction, no parry at close/diagonal hits), tight calibration sanity limits, near-miss 0.45 margin fallback, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
+    VNY // REMNANT v5.78
+    v5.78: close-range reliability - smart/non-smart counter retaliation guard (no own attack that locks guard while a nearby opponent can swing again), near-miss margin tuned to 0.22, yaw-rate easing/stop fallback, ground-truth live part overlap emergency press, orientation-corrected live hitbox pose lock, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -3741,6 +3741,17 @@ do
             if C.smart_counter and S._smart_plan then
                 local plan = S._smart_plan(attacker_name, attacker_char, attacker_is_npc, my_char, now)
                 if not plan.ok then return end
+            elseif not attacker_is_npc then
+                -- non-smart path: never counter a nearby player (their next queued swing
+                -- would land while our own attack locks the guard)
+                local ar2 = attacker_char and attacker_char.Parent and hrp(attacker_char)
+                local mr2 = my_char and hrp(my_char)
+                if ar2 and mr2 then
+                    local dist2 = (ar2.Position - mr2.Position).Magnitude
+                    local aw2 = get_weapon_name and get_weapon_name(attacker_char) or "Katana"
+                    local areach2 = (WEAPON_RANGE and WEAPON_RANGE[aw2]) or 9
+                    if dist2 <= areach2 + 4.0 then return end
+                end
             end
 
             local deflect_ready = 0
@@ -4252,6 +4263,17 @@ do
         if ast.blocking then return false, "attacker_blocking" end
         if ast.dodging then return false, "attacker_dodging" end
         if ast.fresh_attack and ast.attack_in and ast.attack_in < 0.70 then return false, "attacker_attacking" end
+        -- retaliation guard: our own swing locks the guard until its hitEnd while a
+        -- deflected attacker recovers in ~0.2-0.3s and can land the next hit inside
+        -- that window (block is forbidden while attacking) -> only counter a player
+        -- who is stunned or too far away to swing back before we can guard again.
+        if not attacker_is_npc and ((ast.busy_until or 0) - now) < 0.95 then
+            local aw = get_weapon_name(ch) or "Katana"
+            local areach = WEAPON_RANGE[aw] or 9
+            if dist <= areach + 4.0 then
+                return false, "retaliation_risk"
+            end
+        end
         local hit_t = hit_time_for(my_weapon, dist)
         local contact_in = hit_t + SMART_ACTION_LATENCY + 0.02
         local vulnerable_s = hit_t + SMART_ACTION_LATENCY + 0.30
@@ -4634,6 +4656,73 @@ do
             end
         end
         return nil
+    end
+
+    function PGEO.part(char, part_name, now)
+        local e = PGEO.parts(char, now)
+        if not e then return nil end
+        if part_name == "Secbox" then return e.secbox end
+        return e.hitbox
+    end
+
+    -- ground-truth check: current live part OBB (profile segments) vs body box (+pad)
+    function PGEO.live_overlap(part, prof, ctx, pad)
+        if not part or not part.Parent or not prof then return false end
+        local ok, cf, sz = pcall(function() return part.CFrame, part.Size end)
+        if not ok or not cf or not sz then return false end
+        local pos = cf.Position
+        local right = cf.RightVector
+        local half = (tonumber(sz.X) or 0) * 0.5
+        if half < 0.2 then return false end
+        local p1x, p1y, p1z = pos.X + right.X * half, pos.Y + right.Y * half, pos.Z + right.Z * half
+        local p2x, p2y, p2z = pos.X - right.X * half, pos.Y - right.Y * half, pos.Z - right.Z * half
+        local qx, qy, qz = ctx.qx, ctx.qy, ctx.qz
+        local qrx, qry, qrz = ctx.qrx, ctx.qry, ctx.qrz
+        local qux, quy, quz = ctx.qux, ctx.quy, ctx.quz
+        local qlx, qly, qlz = ctx.qlx, ctx.qly, ctx.qlz
+        local pd = pad or 0
+        local minx, maxx = ctx.minx - pd, ctx.maxx + pd
+        local miny, maxy = ctx.miny - pd, ctx.maxy + pd
+        local minz, maxz = ctx.minz - pd, ctx.maxz + pd
+        local bcx, bcy, bcz = (minx + maxx) * 0.5, (miny + maxy) * 0.5, (minz + maxz) * 0.5
+        local brad = ctx.brad + pd * 1.75
+        for i = 1, #prof do
+            local pr = prof[i]
+            local fa, fb, sc = pr[1], pr[2], pr[3]
+            local ax = p1x + (p2x - p1x) * fa
+            local ay = p1y + (p2y - p1y) * fa
+            local az = p1z + (p2z - p1z) * fa
+            local bx = p1x + (p2x - p1x) * fb
+            local by = p1y + (p2y - p1y) * fb
+            local bz = p1z + (p2z - p1z) * fb
+            local dx, dy, dz = bx - ax, by - ay, bz - az
+            local slen = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if slen > 1e-4 then
+                local cx, cy, cz = (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5
+                local ddx, ddy, ddz = cx - qx, cy - qy, cz - qz
+                local lcx = ddx * qrx + ddy * qry + ddz * qrz
+                local lcy = ddx * qux + ddy * quy + ddz * quz
+                local lcz = -(ddx * qlx + ddy * qly + ddz * qlz)
+                local e0 = slen * 0.5
+                local e1 = HALF_Y * sc
+                local e2 = HALF_Z * sc
+                local rsum = e0 + e1 + e2 + brad
+                local sx, sy, sz2 = lcx - bcx, lcy - bcy, lcz - bcz
+                if sx * sx + sy * sy + sz2 * sz2 <= rsum * rsum then
+                    local inv = 1 / slen
+                    local ux, uy, uz = dx * inv, dy * inv, dz * inv
+                    local u0x = ux * qrx + uy * qry + uz * qrz
+                    local u0y = ux * qux + uy * quy + uz * quz
+                    local u0z = -(ux * qlx + uy * qly + uz * qlz)
+                    local u1x, u1y, u1z, u2x, u2y, u2z = basis_from_axis(u0x, u0y, u0z)
+                    if obb_hits_aabb(lcx, lcy, lcz, u0x, u0y, u0z, u1x, u1y, u1z, u2x, u2y, u2z,
+                                     e0, e1, e2, minx, maxx, miny, maxy, minz, maxz) then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
     end
 
     -- cached Hitbox/Secbox part lookup on the attacker character
@@ -5297,14 +5386,33 @@ local function combat_tick()
                                 if dt_cap > 1.10 then dt_cap = 1.10 end
                                 local tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
                                 if not tc then
-                                    -- safety margin: near misses within 0.45 studs still press
-                                    actx.pad = 0.45
+                                    -- small safety margin for residual calibration error
+                                    actx.pad = 0.22
                                     tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
                                     actx.pad = 0
+                                end
+                                if not tc and (actx.om or 0) ~= 0 then
+                                    -- yaw-rate fallback: a turn that eases or stops before contact
+                                    local om0 = actx.om
+                                    actx.om = om0 * 0.4
+                                    tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
+                                    if not tc then
+                                        actx.om = 0
+                                        tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
+                                    end
+                                    actx.om = om0
                                 end
                                 if tc and tc <= t_win_end + 0.05 then
                                     gate_ok = true
                                     t_contact = tc
+                                end
+                                -- ground-truth safety net: the live animated part is already at/near our body
+                                if (not gate_ok or t_contact > 0.06) and tp >= ws_clip - 0.03 and tp <= we_clip + 0.02 then
+                                    local livep = PGEO.part(ent.char, part_name, now)
+                                    if livep and PGEO.live_overlap(livep, prof, actx, 0.30) then
+                                        gate_ok = true
+                                        t_contact = 0.01
+                                    end
                                 end
                             else
                                 -- geometry unavailable: reach-curve / radial fallback
@@ -7229,7 +7337,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.77 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.78 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8526,7 +8634,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.77 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.78 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8775,7 +8883,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.77 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.78 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -8948,4 +9056,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.77 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.78 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
