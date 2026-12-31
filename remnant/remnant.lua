@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.78
-    v5.78: close-range reliability - smart/non-smart counter retaliation guard (no own attack that locks guard while a nearby opponent can swing again), near-miss margin tuned to 0.22, yaw-rate easing/stop fallback, ground-truth live part overlap emergency press, orientation-corrected live hitbox pose lock, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
+    VNY // REMNANT v5.79
+    v5.79: runtime-adaptive combat data - reads the current game's own AnimationIds, WeaponData Reach rows, AnimationTimings markers, CombatConfig hitbox profiles/lunge constants and weapon rig part sizes at load (baked v7322 fallback), far-swing fast reject + throttled fallbacks, counter retaliation guard, live hitbox pose lock, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -622,6 +622,183 @@ local WEAPON_RANGE = { Katana = 9, Naginata = 12, Pistol = 20, ["?"] = 10 }
 local PISTOL_PROJ_SPEED = 120  -- projectile speed from RangedData
 local SECBOX_RANGE = 7  -- naginata shaft/butt (phase 1) reach: ComboRange.secondary
 
+-- v5.79 runtime-adaptive combat data: read the CURRENT game's own tables at load so
+-- game updates (animation ids, hit windows, Reach rows, hitbox profiles/sizes, lunge
+-- constants) are picked up automatically. Any failure keeps the baked v7322 data.
+LUNGE_CFG = { max = 20, min = 5, decay = 2.5, stop = 4.4 }
+FEINT_CFG = { commit_lead = 0.18 }
+LIVE_HALF = { y = 0.33, z = 0.34 }
+LIVE_PROFILES = {}
+do
+    pcall(function()
+        local RS = game:GetService("ReplicatedStorage")
+        local Shared = RS:FindFirstChild("Shared")
+        local wd = RS:FindFirstChild("WeaponData")
+        local CSys = RS:FindFirstChild("CombatSystem")
+        local cfg = CSys and CSys:FindFirstChild("CombatConfig")
+        if cfg then cfg = require(cfg) end
+        local wrmInst = Shared and Shared:FindFirstChild("WeaponRigManager")
+        if not wrmInst then wrmInst = RS:FindFirstChild("WeaponRigManager") end
+        local wrm = wrmInst and require(wrmInst)
+        local idsMod = Shared and Shared:FindFirstChild("AnimationIds")
+        if idsMod then idsMod = require(idsMod) end
+        local swordMod = wd and wd:FindFirstChild("SwordData")
+        local poleMod = wd and wd:FindFirstChild("PolearmData")
+        local sword = swordMod and require(swordMod)
+        local pole = poleMod and require(poleMod)
+
+        if type(cfg) == "table" then
+            local function num(v, d) return (type(v) == "number" and v > 0) and v or d end
+            LUNGE_CFG.max = num(cfg.ATTACK_LUNGE_MAX_SPEED, 20)
+            LUNGE_CFG.min = num(cfg.ATTACK_LUNGE_MIN_SPEED, 5)
+            LUNGE_CFG.decay = num(cfg.ATTACK_LUNGE_DECAY_RATE, 2.5)
+            LUNGE_CFG.stop = num(cfg.LUNGE_STOP_DISTANCE, 4.4)
+            local fcl = tonumber(cfg.FEINT_COMMIT_LEAD)
+            if fcl and fcl > 0.05 and fcl < 0.60 then FEINT_CFG.commit_lead = fcl end
+        end
+
+        local function rig_size(weaponName, partName)
+            if not (wrm and type(wrm.GetWeaponRigTemplate) == "function") then return nil end
+            local ok, tmpl = pcall(wrm.GetWeaponRigTemplate, weaponName)
+            if not ok or not tmpl then return nil end
+            local part = tmpl:FindFirstChild(partName, true)
+            if part and part:IsA("BasePart") then return part.Size end
+            return nil
+        end
+        local ks = rig_size("Katana", "Hitbox")
+        local ns = rig_size("Naginata", "Secbox")
+        local ksx = (ks and ks.X and ks.X > 0.5) and ks.X or 4.13
+        local nsx = (ns and ns.X and ns.X > 0.5) and ns.X or 5.755
+        if ks and ks.Y and ks.Y > 0.05 and ks.Z and ks.Z > 0.05 then
+            LIVE_HALF.y = ks.Y * 0.5
+            LIVE_HALF.z = ks.Z * 0.5
+        end
+
+        local function beam_profile(beam, len)
+            if type(beam) ~= "table" or type(beam.Segments) ~= "table" or len <= 0.05 then return nil end
+            local total = 0
+            for _, sg in ipairs(beam.Segments) do total = total + (tonumber(sg.LengthFraction) or 0) end
+            if total <= 0 then return nil end
+            local half = len * 0.5
+            local dir = tonumber(beam.Direction) or 1
+            local out = {}
+            local cursor = -half
+            local nseg = #beam.Segments
+            for si, sg in ipairs(beam.Segments) do
+                local frac = (tonumber(sg.LengthFraction) or 0) / total
+                local segLen = len * frac
+                local x1
+                if si == nseg then x1 = half else x1 = cursor + segLen end
+                local off = ((cursor + x1) * 0.5) * dir
+                local lo, hi = off - segLen * 0.5, off + segLen * 0.5
+                local fa = (half - hi) / len
+                local fb = (half - lo) / len
+                if fa < 0 then fa = 0 elseif fa > 1 then fa = 1 end
+                if fb < 0 then fb = 0 elseif fb > 1 then fb = 1 end
+                if fb > fa + 1e-4 then out[#out + 1] = { fa, fb, tonumber(sg.Scale) or 1 } end
+                cursor = x1
+            end
+            if #out == 0 then return nil end
+            table.sort(out, function(a, b) return a[1] < b[1] end)
+            return out
+        end
+        if type(cfg) == "table" and type(cfg.MELEE_STEPPED_HITBOX_PROFILES) == "table" then
+            local P = cfg.MELEE_STEPPED_HITBOX_PROFILES
+            local kb = P.Katana and P.Katana.Hitbox
+            local sb = P.Naginata and P.Naginata.Secbox
+            local kp = beam_profile(kb, ksx)
+            if kp then LIVE_PROFILES.katana = kp end
+            local sp = beam_profile(sb, nsx)
+            if sp then LIVE_PROFILES.shaft = sp end
+        end
+
+        if type(idsMod) == "table" and type(idsMod.Weapons) == "table" then
+            for _, wn in ipairs({ "Katana", "Naginata", "Pistol" }) do
+                local w = idsMod.Weapons[wn]
+                local fid = w and w.Ids and w.Ids.Feint
+                if type(fid) == "string" and #fid > 12 then FEINTS[fid] = true end
+            end
+            local timings = Shared and Shared:FindFirstChild("AnimationTimings")
+            local attrs = timings and timings:GetAttributes() or {}
+            local http = game:GetService("HttpService")
+            local clips = {}
+            for k, v in pairs(attrs) do
+                local kstr = tostring(k)
+                if kstr:sub(1, 3) == "id_" then
+                    local data = v
+                    if type(v) == "string" then
+                        local okd, dec = pcall(function() return http:JSONDecode(v) end)
+                        data = okd and dec or nil
+                    end
+                    if type(data) == "table" and type(data.markers) == "table" then
+                        clips[kstr:sub(4)] = data.markers
+                    end
+                end
+            end
+            local function rows_from_flat(flat, ws, we)
+                if type(flat) ~= "table" then return nil end
+                local rows = {}
+                local n = #flat
+                local i = 1
+                while i + 6 <= n do
+                    local t = tonumber(flat[i])
+                    if t and t >= ws - 0.002 and t <= we + 0.002 then
+                        local row = { t, tonumber(flat[i + 1]) or 0, tonumber(flat[i + 2]) or 0,
+                            tonumber(flat[i + 3]) or 0, tonumber(flat[i + 4]) or 0,
+                            tonumber(flat[i + 5]) or 0, tonumber(flat[i + 6]) or 0 }
+                        local prev = rows[#rows]
+                        if prev and math.abs(prev[1] - t) < 0.0002 then
+                            rows[#rows] = row
+                        else
+                            rows[#rows + 1] = row
+                        end
+                    end
+                    i = i + 7
+                end
+                if #rows < 2 then return nil end
+                table.sort(rows, function(a, b) return a[1] < b[1] end)
+                return rows
+            end
+            local wspecs = {
+                { weapon = "Katana", data = sword and sword.Katana },
+                { weapon = "Naginata", data = pole and pole.Naginata },
+            }
+            local names = { { "Combo1", "C1" }, { "Combo2", "C2" }, { "Combo3", "C3" }, { "Combo4", "C4" },
+                { "DashAttackForward", "DF" }, { "DashAttackBackward", "DB" } }
+            for _, sp in ipairs(wspecs) do
+                local w = idsMod.Weapons[sp.weapon]
+                local wIds = w and w.Ids
+                local wdta = sp.data
+                if wIds and wdta and type(wdta.Reach) == "table" and type(wdta.Reach.Moves) == "table" then
+                    for _, nm in ipairs(names) do
+                        local aid = wIds[nm[1]]
+                        local mv = wdta.Reach.Moves[nm[1]]
+                        if type(aid) == "string" and mv then
+                            local idn = aid:match("(%d+)$")
+                            local mk = idn and clips[idn]
+                            if mk and type(mk.hitStart) == "number" and type(mk.hitEnd) == "number" then
+                                local two = type(mk.secStart) == "number" and type(mk.secEnd) == "number" and mk.secEnd <= mk.hitStart + 0.002
+                                local a = { weapon = sp.weapon, name = nm[2], hit = mk.hitStart, hitend = mk.hitEnd }
+                                if two then
+                                    a.hit = mk.secStart; a.hitend = mk.secEnd
+                                    a.hit2 = mk.hitStart; a.hit2end = mk.hitEnd
+                                    a.seg = rows_from_flat(mv.Shaft, mk.secStart, mk.secEnd) or rows_from_flat(mv.Blade, mk.secStart, mk.secEnd)
+                                    a.seg2 = rows_from_flat(mv.Blade, mk.hitStart, mk.hitEnd)
+                                else
+                                    a.seg = rows_from_flat(mv.Blade, mk.hitStart, mk.hitEnd)
+                                end
+                                if a.seg and (not two or a.seg2) then
+                                    ATTACKS[aid] = a
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+
 ------------ combo chains (for combo predictor) ------------
 local COMBO_CHAIN = {
     Katana   = { C1 = "C2", C2 = "C3", C3 = "C4" },  -- C4 = combo end
@@ -1087,13 +1264,18 @@ end
 -- prediction-based: will this attack reach us when it lands?
 -- uses closing speed + dash lunge to predict distance at hit time
 local function lunge_travel(t, d)
-    -- v7322 AttackRules.LungeSpeed integral: 5 + 15*exp(-2.5*u/d) studs/s (ATTACK_LUNGE_*)
+    -- live AttackRules.LungeSpeed integral: min + (max-min)*exp(-decay*u/d) studs/s
+    -- (LUNGE_CFG is refreshed at load from the game's current CombatConfig)
+    local lmax = (LUNGE_CFG and LUNGE_CFG.max) or 20
+    local lmin = (LUNGE_CFG and LUNGE_CFG.min) or 5
+    local ldec = (LUNGE_CFG and LUNGE_CFG.decay) or 2.5
+    if ldec <= 0 then ldec = 2.5 end
     if t <= 0 then return 0 end
-    if type(d) ~= "number" or d <= 0.01 then return 5 * t end
+    if type(d) ~= "number" or d <= 0.01 then return lmin * t end
     if t <= d then
-        return 5 * t + 6 * d * (1 - math.exp(-2.5 * t / d))
+        return lmin * t + (lmax - lmin) * d / ldec * (1 - math.exp(-ldec * t / d))
     end
-    return 5 * d + 6 * d * (1 - math.exp(-2.5)) + (5 + 15 * math.exp(-2.5)) * (t - d)
+    return lmin * d + (lmax - lmin) * d / ldec * (1 - math.exp(-ldec)) + (lmin + (lmax - lmin) * math.exp(-ldec)) * (t - d)
 end
 
 local function contact_from_curve(dist, curve, h, tp, spd, approach, lunge_d, max_close)
@@ -2003,9 +2185,10 @@ do
             local my = LP.Character
             return defender == nil or defender == my
         end
-        local function recent_press_for(now, attacker_name)
+        local function recent_press_for(now, attacker_name, max_age)
+            local lim = max_age or 0.55
             for _, d in pairs(G.demands) do
-                if d.pressed_at and d.pressed_at > 0 and (now - d.pressed_at) <= 0.55
+                if d.pressed_at and d.pressed_at > 0 and (now - d.pressed_at) <= lim
                     and (not d.char or not attacker_name or d.char.Name == attacker_name) then
                     return true
                 end
@@ -2172,8 +2355,9 @@ do
                 G.hit_until = now + 0.10
                 G.last_combat_at = now
                 G.last_contact_at = now
-                -- hit after a press = press was too late; learn a positive lead bias
-                if recent_press_for(now, attacker_name) then
+                -- hit right after a press = press was too late; learn a positive lead bias.
+                -- (older presses are whiff-lock / feint-bait follow-ups, not timing evidence)
+                if recent_press_for(now, attacker_name, 0.22) then
                     S.lead_bias = math.clamp((S.lead_bias or 0) + 0.02, -0.10, 0.10)
                 end
                 if G.down then _raw_release("hit") end
@@ -4486,10 +4670,11 @@ do
     end
 
     function PGEO.profile(weapon, phase, two_phase)
-        if weapon == "Katana" then return PROFILES.katana, "Hitbox" end
+        local lp = LIVE_PROFILES
+        if weapon == "Katana" then return (lp and lp.katana) or PROFILES.katana, "Hitbox" end
         if weapon == "Naginata" then
             if two_phase then
-                if phase == 1 then return PROFILES.shaft, "Secbox" end
+                if phase == 1 then return (lp and lp.shaft) or PROFILES.shaft, "Secbox" end
                 return PROFILES.single, "Hitbox"
             end
             return PROFILES.single, "Hitbox"
@@ -4636,8 +4821,8 @@ do
                         local k_cy = ddx * qux + ddy * quy + ddz * quz
                         local k_cz = -(ddx * qlx + ddy * qly + ddz * qlz)
                         local e0 = slen * 0.5
-                        local e1 = HALF_Y * sc
-                        local e2 = HALF_Z * sc
+                        local e1 = (LIVE_HALF and LIVE_HALF.y or HALF_Y) * sc
+                        local e2 = (LIVE_HALF and LIVE_HALF.z or HALF_Z) * sc
                         local rsum = e0 + e1 + e2 + brad
                         local bdx, bdy, bdz = k_cx - bcx, k_cy - bcy, k_cz - bcz
                         if bdx * bdx + bdy * bdy + bdz * bdz <= rsum * rsum then
@@ -4704,8 +4889,8 @@ do
                 local lcy = ddx * qux + ddy * quy + ddz * quz
                 local lcz = -(ddx * qlx + ddy * qly + ddz * qlz)
                 local e0 = slen * 0.5
-                local e1 = HALF_Y * sc
-                local e2 = HALF_Z * sc
+                local e1 = (LIVE_HALF and LIVE_HALF.y or HALF_Y) * sc
+                local e2 = (LIVE_HALF and LIVE_HALF.z or HALF_Z) * sc
                 local rsum = e0 + e1 + e2 + brad
                 local sx, sy, sz2 = lcx - bcx, lcy - bcy, lcz - bcz
                 if sx * sx + sy * sy + sz2 * sz2 <= rsum * rsum then
@@ -4983,6 +5168,11 @@ local function combat_tick()
             local fdrop = false
             for fk, fd in pairs(G.demands) do
                 if fd.attack_key and tostring(fd.attack_key):sub(1, #fpref) == fpref then
+                    if fd.pressed_at and fd.pressed_at > 0 and (now - fd.pressed_at) < 0.30
+                        and (S.lead_bias or 0) > 0 then
+                        -- a press that got baited by a feint was too early: ease positive bias back
+                        S.lead_bias = math.clamp(S.lead_bias - 0.01, -0.10, 0.10)
+                    end
                     G.demands[fk] = nil
                     fdrop = true
                 end
@@ -5362,7 +5552,7 @@ local function combat_tick()
                             end
                         else
                             local lunge_d = atk.hit2end or atk.hitend or 0
-                            local max_close = ent_dist - 4.4
+                            local max_close = ent_dist - ((LUNGE_CFG and LUNGE_CFG.stop) or 4.4)
                             if max_close < 0 then max_close = 0 end
                             local d0 = 0
                             if lunge_d > 0 then
@@ -5371,7 +5561,25 @@ local function combat_tick()
                                 if tl < 0 then tl = 0 end
                                 d0 = lunge_travel(tl, lunge_d)
                             end
-                            if rows and #rows > 0 and actx then
+                            local far_reject = false
+                            if rows and #rows > 0 then
+                                local rmax = (phase == 2) and atk._rmax2 or atk._rmax
+                                if rmax == nil then
+                                    rmax = 0
+                                    for i = 1, #rows do
+                                        local rr = rows[i]
+                                        local n1 = math.sqrt(rr[2] * rr[2] + rr[3] * rr[3] + rr[4] * rr[4])
+                                        local n2 = math.sqrt(rr[5] * rr[5] + rr[6] * rr[6] + rr[7] * rr[7])
+                                        if n1 > rmax then rmax = n1 end
+                                        if n2 > rmax then rmax = n2 end
+                                    end
+                                    if phase == 2 then atk._rmax2 = rmax else atk._rmax = rmax end
+                                end
+                                local lunge_full = 0
+                                if lunge_d > 0 then lunge_full = lunge_travel(lunge_d, lunge_d) end
+                                if ent_dist > rmax + lunge_full + 4.0 then far_reject = true end
+                            end
+                            if rows and #rows > 0 and actx and not far_reject then
                                 local prof, part_name = PGEO.profile(atk.weapon, phase, atk.hit2 ~= nil)
                                 local corr = nil
                                 local first_rt, last_rt = rows[1][1], rows[#rows][1]
@@ -5384,14 +5592,15 @@ local function combat_tick()
                                 actx.max_close = max_close
                                 local dt_cap = t_win_end
                                 if dt_cap > 1.10 then dt_cap = 1.10 end
+                                local near_win = t_win_start <= 0.50
                                 local tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
-                                if not tc then
+                                if not tc and near_win then
                                     -- small safety margin for residual calibration error
                                     actx.pad = 0.22
                                     tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
                                     actx.pad = 0
                                 end
-                                if not tc and (actx.om or 0) ~= 0 then
+                                if not tc and near_win and (actx.om or 0) ~= 0 then
                                     -- yaw-rate fallback: a turn that eases or stops before contact
                                     local om0 = actx.om
                                     actx.om = om0 * 0.4
@@ -5407,11 +5616,13 @@ local function combat_tick()
                                     t_contact = tc
                                 end
                                 -- ground-truth safety net: the live animated part is already at/near our body
-                                if (not gate_ok or t_contact > 0.06) and tp >= ws_clip - 0.03 and tp <= we_clip + 0.02 then
+                                -- emergency only: no planned press yet, or the planned contact is already due;
+                                -- never override a healthy future schedule (that would press too early)
+                                if (not gate_ok or (t_contact and t_contact <= 0.02)) and tp >= ws_clip - 0.02 and tp <= we_clip + 0.02 then
                                     local livep = PGEO.part(ent.char, part_name, now)
-                                    if livep and PGEO.live_overlap(livep, prof, actx, 0.30) then
+                                    if livep and PGEO.live_overlap(livep, prof, actx, 0.25) then
                                         gate_ok = true
-                                        t_contact = 0.01
+                                        if not t_contact or t_contact > 0.01 then t_contact = 0.01 end
                                     end
                                 end
                             else
@@ -5466,6 +5677,31 @@ local function combat_tick()
                                 end
                                 local fkey = key .. "|" .. tostring(info.start) .. "|p" .. tostring(phase)
                                 local press_at = abs_c - lead_real
+                                -- feint-late press: the game allows feinting until FEINT_COMMIT_LEAD
+                                -- (0.18s) before the hit (phase feints on two-phase attacks until
+                                -- hitStart). If waiting until the local clip passes that cutoff still
+                                -- arrives before contact, delay the press so a late feint has time to
+                                -- replicate and cancel it instead of baiting a whiff.
+                                do
+                                    local fcl = (FEINT_CFG and FEINT_CFG.commit_lead) or S.feint_commit_lead or 0.18
+                                    local cutoff_clip
+                                    if atk.hit2 then
+                                        if phase == 2 then
+                                            cutoff_clip = atk.hit2 -- phase-feint window is secEnd..hitStart
+                                        else
+                                            cutoff_clip = atk.hit - fcl * spd
+                                        end
+                                    else
+                                        cutoff_clip = atk.hit - fcl * spd
+                                    end
+                                    if cutoff_clip and cutoff_clip > 0 then
+                                        local cut_local = now + (cutoff_clip - tp) / spd
+                                        local cand = cut_local + 0.02
+                                        if cand > press_at and cand <= abs_c - ping_s - 0.025 then
+                                            press_at = cand
+                                        end
+                                    end
+                                end
                                 local cur2 = ph.dkey and G.demands[ph.dkey] or nil
                                 if ph.pressed_epoch ~= nil and ph.pressed_at and ph.pressed_at > 0 then
                                     -- re-arm only when the armed press cannot cover the hit:
@@ -7337,7 +7573,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.78 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.79 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8634,7 +8870,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.78 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.79 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8883,7 +9119,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.78 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.79 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -9056,4 +9292,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.78 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.79 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
