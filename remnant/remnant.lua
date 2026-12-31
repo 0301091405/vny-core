@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.76
-    v5.76: exact Hitbox/Secbox OBB + stepped profile sweep, live part pose lock, independent per-phase parry scheduling with re-arm, auto-unsheathe OFF never draws / ON draws only at a due parry press (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
+    VNY // REMNANT v5.77
+    v5.77: v5.76 hotfix - live hitbox pose lock orientation corrected (was 180deg flipped -> corrupted in-window prediction, no parry at close/diagonal hits), tight calibration sanity limits, near-miss 0.45 margin fallback, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD) on the v7322 dump mechanics
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -4503,7 +4503,15 @@ do
         local qux, quy, quz = ctx.qux, ctx.quy, ctx.quz
         local qlx, qly, qlz = ctx.qlx, ctx.qly, ctx.qlz
         local minx, maxx, miny, maxy, minz, maxz = ctx.minx, ctx.maxx, ctx.miny, ctx.maxy, ctx.minz, ctx.maxz
-        local bcx, bcy, bcz, brad = (minx + maxx) * 0.5, (miny + maxy) * 0.5, (minz + maxz) * 0.5, ctx.brad
+        local brad = ctx.brad
+        local pad = ctx.pad or 0
+        if pad ~= 0 then
+            minx = minx - pad; maxx = maxx + pad
+            miny = miny - pad; maxy = maxy + pad
+            minz = minz - pad; maxz = maxz + pad
+            brad = brad + pad * 1.75
+        end
+        local bcx, bcy, bcz = (minx + maxx) * 0.5, (miny + maxy) * 0.5, (minz + maxz) * 0.5
         local om = ctx.om or 0
         if om > 14 then om = 14 elseif om < -14 then om = -14 end
         local latx, latz = ctx.latx or 0, ctx.latz or 0
@@ -4695,8 +4703,9 @@ do
         local right = cf.RightVector
         local half = (tonumber(sz.X) or 0) * 0.5
         if half < 0.2 then return nil end
-        local l1x, l1y, l1z = pos.X - right.X * half, pos.Y - right.Y * half, pos.Z - right.Z * half
-        local l2x, l2y, l2z = pos.X + right.X * half, pos.Y + right.Y * half, pos.Z + right.Z * half
+        -- meta p1 is the +X end of the part; p2 is the -X end (verified against live probes)
+        local l1x, l1y, l1z = pos.X + right.X * half, pos.Y + right.Y * half, pos.Z + right.Z * half
+        local l2x, l2y, l2z = pos.X - right.X * half, pos.Y - right.Y * half, pos.Z - right.Z * half
         local x1, y1, z1, x2, y2, z2 = seg_at(rows, #rows, tp)
         local rp = root_cf.Position
         local R, U, L = root_cf.RightVector, root_cf.UpVector, root_cf.LookVector
@@ -4710,7 +4719,7 @@ do
         if (amx * amx + amz * amz) > 0.04 and (alx * alx + alz * alz) > 0.04 then
             yaw = math.atan2(amz * alx - amx * alz, amx * alx + amz * alz)
         end
-        if yaw > 0.70 then yaw = 0.70 elseif yaw < -0.70 then yaw = -0.70 end
+        if yaw > 0.55 or yaw < -0.55 then return nil end
         local cy, sy = math.cos(yaw), math.sin(yaw)
         local rx1, rz1 = x1 * cy + z1 * sy, -x1 * sy + z1 * cy
         local rx2, rz2 = x2 * cy + z2 * sy, -x2 * sy + z2 * cy
@@ -4723,13 +4732,13 @@ do
         local mcx, mcy, mcz = (w1x + w2x) * 0.5, (w1y + w2y) * 0.5, (w1z + w2z) * 0.5
         local lcx, lcy, lcz = (l1x + l2x) * 0.5, (l1y + l2y) * 0.5, (l1z + l2z) * 0.5
         local ddx, ddy, ddz = lcx - mcx, lcy - mcy, lcz - mcz
-        if ddx * ddx + ddy * ddy + ddz * ddz > 16 then return nil end
+        if ddx * ddx + ddy * ddy + ddz * ddz > 6.25 then return nil end
         local cdx = ddx * R.X + ddy * R.Y + ddz * R.Z
         local cdy = ddx * U.X + ddy * U.Y + ddz * U.Z
         local cdz = -(ddx * L.X + ddy * L.Y + ddz * L.Z)
-        if cdx > 2.2 then cdx = 2.2 elseif cdx < -2.2 then cdx = -2.2 end
-        if cdz > 2.2 then cdz = 2.2 elseif cdz < -2.2 then cdz = -2.2 end
-        if cdy > 1.2 then cdy = 1.2 elseif cdy < -1.2 then cdy = -1.2 end
+        if cdx > 1.6 then cdx = 1.6 elseif cdx < -1.6 then cdx = -1.6 end
+        if cdz > 1.6 then cdz = 1.6 elseif cdz < -1.6 then cdz = -1.6 end
+        if cdy > 1.0 then cdy = 1.0 elseif cdy < -1.0 then cdy = -1.0 end
         local cache = PGEO._calib
         if not cache then cache = {}; PGEO._calib = cache end
         local prev = cache[ckey]
@@ -5287,6 +5296,12 @@ local function combat_tick()
                                 local dt_cap = t_win_end
                                 if dt_cap > 1.10 then dt_cap = 1.10 end
                                 local tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
+                                if not tc then
+                                    -- safety margin: near misses within 0.45 studs still press
+                                    actx.pad = 0.45
+                                    tc = PGEO.contact(actx, rows, prof, tp, spd, dt_cap, corr)
+                                    actx.pad = 0
+                                end
                                 if tc and tc <= t_win_end + 0.05 then
                                     gate_ok = true
                                     t_contact = tc
@@ -7214,7 +7229,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.76 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.77 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8511,7 +8526,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.76 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.77 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -8760,7 +8775,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.76 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.77 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -8933,4 +8948,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.76 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.77 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
