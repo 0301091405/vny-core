@@ -1,6 +1,6 @@
 --[[
-    VNY // REMNANT v5.79
-    v5.79: runtime-adaptive combat data - reads the current game's own AnimationIds, WeaponData Reach rows, AnimationTimings markers, CombatConfig hitbox profiles/lunge constants and weapon rig part sizes at load (baked v7322 fallback), far-swing fast reject + throttled fallbacks, counter retaliation guard, live hitbox pose lock, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD)
+    VNY // REMNANT v5.80
+    v5.80: high-ping close-range feint recovery - when the late-feint press delay cannot both wait for the feint cutoff and arrive in time, presses land with a wider arrival margin so a baited whiff lock ends before the attacker's fastest (C4/DF/DB) follow-up lands; adaptive runtime combat data loader (live AnimationIds/Reach/timings/hitbox profiles/lunge/feint lead), feint-late press clamp, bias hygiene, far-swing reject, counter retaliation guard, live hitbox pose lock, per-phase exact OBB scheduler + auto-unsheathe gating (guard/parry, combat engine, NPC parry, smart counter, collect/weight, ESP/lore/zone, social, config, extras, HUD)
     smart counter (weapon+exhaustion aware) | auto-collect fragments | ignore fragment weight
     party fix: live PartyUpdated remote sync | faction fix: @FactionId attribute | pistol range 18→20
     v5.11: lore ESP visibility fix | guard-dodge configurable threshold | cache GC on player leave
@@ -5697,8 +5697,17 @@ local function combat_tick()
                                     if cutoff_clip and cutoff_clip > 0 then
                                         local cut_local = now + (cutoff_clip - tp) / spd
                                         local cand = cut_local + 0.02
-                                        if cand > press_at and cand <= abs_c - ping_s - 0.025 then
+                                        local min_arr = 0.015
+                                        if cand > press_at and cand <= abs_c - ping_s - min_arr then
                                             press_at = cand
+                                        elseif cand > abs_c - ping_s - min_arr and not (atk.hit2 and phase == 2) then
+                                            -- cannot wait for the feint cutoff and still arrive in time
+                                            -- (high RTT): press with a wider arrival margin instead so
+                                            -- that even if baited, the 0.58s whiff lock ends before the
+                                            -- attacker's fastest (C4) follow-up lands. Phase-2 presses stay
+                                            -- natural (they need the full late tolerance under motion).
+                                            local early_at = abs_c - ping_s - 0.15
+                                            if early_at < press_at then press_at = early_at end
                                         end
                                     end
                                 end
@@ -7573,7 +7582,7 @@ local function build_menu()
     make_keybind(gb_feat_keys, "whitelist toggle", "key_whitelist", 3)
 
     local gb_info = make_groupbox(kbp, "info", UDim2.new(0, hw + 8, 0, 4), UDim2.new(0, hw, 0, content_h - 4))
-    make_label(gb_info, "v5.79 | VNY // remnant", 0, T.muted)
+    make_label(gb_info, "v5.80 | VNY // remnant", 0, T.muted)
     make_label(gb_info, "click keybind, press key | ESC = clear", 1, T.sec)
     make_label(gb_info, "HUDs: drag while menu open, scroll to resize", 2, T.sec)
     make_label(gb_info, "", 3)
@@ -8870,7 +8879,7 @@ local function build_mobile_menu()
         end
     end)
     mob_section(cfp, "info", 25)
-    mob_info(cfp, "v5.79 - VNY // remnant", 26, T.muted)
+    mob_info(cfp, "v5.80 - VNY // remnant", 26, T.muted)
     mob_info(cfp, "native mobile input (InputDispatcher)", 27)
 
     mob_section(cfp, "config", 30)
@@ -9119,7 +9128,7 @@ local function feature_lines()
     add("Faster Draw", C.fast_draw)
     local path = G and G.path_good
     local lead = PARRY_LEAD + (S._ping_lead_s or 0) + ((G and G.path_lead_extra) or 0) + (S.lead_bias or 0)
-    local vline = string.format("VNY v5.79 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
+    local vline = string.format("VNY v5.80 | %s | lead %+.0fms | bias %+.0fms", tostring(path or "probe"), lead * 1000, (S.lead_bias or 0) * 1000)
     lines[#lines + 1] = '<font color="#8a8f98">' .. vline .. '</font>'
     plain[#plain + 1] = vline
     return lines, plain
@@ -9292,4 +9301,4 @@ end
 pcall(save_config, C)
 
 local key_str = C.key_menu .. "=menu | " .. C.key_unhook .. "=unhook"
-print(fmt("[vny/remnant] v5.79 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
+print(fmt("[vny/remnant] v5.80 | %d attacks | 7-layer pistol deflect | v0.2 pit fix | %s", n_atk, key_str))
